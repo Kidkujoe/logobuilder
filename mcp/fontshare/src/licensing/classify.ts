@@ -1,20 +1,64 @@
 import type { LicenseEvidence } from "../schemas.js";
 
-const OFL_PHRASE = /\bsil\s+open\s+font\s+license\s+1\.1\b/i;
-const ITF_FFL_PHRASE = /\bitf\s+free\s+font\s+license\b/i;
+type EvidenceSignal = "OFL" | "ITF_FFL" | "UNKNOWN" | "ABSENT";
+type LicenseDecision = LicenseEvidence["class"];
 
-const OFL_HOSTS = new Set(["openfontlicense.org", "www.openfontlicense.org"]);
-const FONTSHARE_HOSTS = new Set(["fontshare.com", "www.fontshare.com"]);
+const TEXT_SIGNALS: Readonly<Record<string, EvidenceSignal>> = {
+  "sil open font license 1.1": "OFL",
+  "itf free font license": "ITF_FFL",
+  "licensed under: sil open font license 1.1": "OFL",
+  "licensed under: itf free font license": "ITF_FFL",
+};
 
-function parseHttpsSource(sourceUrl: string): {
-  sourceUrl: string;
-  url: URL;
-} {
-  const normalizedSourceUrl = sourceUrl.trim();
+const OFL_URLS = new Set([
+  "https://openfontlicense.org/",
+  "https://www.openfontlicense.org/",
+]);
+
+const ITF_FFL_URLS = new Set([
+  "https://fontshare.com/licenses/itf-ffl",
+  "https://fontshare.com/licenses/itf-ffl/",
+  "https://www.fontshare.com/licenses/itf-ffl",
+  "https://www.fontshare.com/licenses/itf-ffl/",
+]);
+
+const AMBIGUOUS: LicenseDecision = "AMBIGUOUS";
+
+const DECISION_TABLE = {
+  ABSENT: {
+    ABSENT: AMBIGUOUS,
+    UNKNOWN: AMBIGUOUS,
+    OFL: "OFL",
+    ITF_FFL: "ITF_FFL",
+  },
+  UNKNOWN: {
+    ABSENT: AMBIGUOUS,
+    UNKNOWN: AMBIGUOUS,
+    OFL: AMBIGUOUS,
+    ITF_FFL: AMBIGUOUS,
+  },
+  OFL: {
+    ABSENT: "OFL",
+    UNKNOWN: "OFL",
+    OFL: "OFL",
+    ITF_FFL: AMBIGUOUS,
+  },
+  ITF_FFL: {
+    ABSENT: "ITF_FFL",
+    UNKNOWN: "ITF_FFL",
+    OFL: AMBIGUOUS,
+    ITF_FFL: "ITF_FFL",
+  },
+} as const satisfies Record<
+  EvidenceSignal,
+  Record<EvidenceSignal, LicenseDecision>
+>;
+
+function parseHttpsSource(sourceUrl: string): URL {
   let url: URL;
 
   try {
-    url = new URL(normalizedSourceUrl);
+    url = new URL(sourceUrl.trim());
   } catch {
     throw new TypeError("License source URL must be a valid HTTPS URL");
   }
@@ -23,27 +67,7 @@ function parseHttpsSource(sourceUrl: string): {
     throw new TypeError("License source URL must use HTTPS");
   }
 
-  return { sourceUrl: normalizedSourceUrl, url };
-}
-
-function isStandardOfficialOrigin(url: URL): boolean {
-  return (
-    url.username === "" &&
-    url.password === "" &&
-    (url.port === "" || url.port === "443")
-  );
-}
-
-function hasOfficialOflUrl(url: URL): boolean {
-  return isStandardOfficialOrigin(url) && OFL_HOSTS.has(url.hostname);
-}
-
-function hasOfficialItfFflUrl(url: URL): boolean {
-  if (!isStandardOfficialOrigin(url) || !FONTSHARE_HOSTS.has(url.hostname)) {
-    return false;
-  }
-
-  return /^\/licenses\/itf-ffl\/?$/.test(url.pathname);
+  return url;
 }
 
 function normalizeEvidenceText(
@@ -53,48 +77,41 @@ function normalizeEvidenceText(
   return normalized === "" ? undefined : normalized;
 }
 
+function classifyText(evidenceText: string | undefined): EvidenceSignal {
+  if (evidenceText === undefined) {
+    return "ABSENT";
+  }
+
+  return TEXT_SIGNALS[evidenceText.toLowerCase()] ?? "UNKNOWN";
+}
+
+function classifyUrl(url: URL): EvidenceSignal {
+  if (OFL_URLS.has(url.href)) {
+    return "OFL";
+  }
+
+  if (ITF_FFL_URLS.has(url.href)) {
+    return "ITF_FFL";
+  }
+
+  return "UNKNOWN";
+}
+
 export function classifyLicense(
   licenseText: string | undefined,
   sourceUrl: string,
 ): LicenseEvidence {
-  const source = parseHttpsSource(sourceUrl);
+  const url = parseHttpsSource(sourceUrl);
   const evidenceText = normalizeEvidenceText(licenseText);
-
-  const hasOflEvidence =
-    (evidenceText !== undefined && OFL_PHRASE.test(evidenceText)) ||
-    hasOfficialOflUrl(source.url);
-  const hasItfFflEvidence =
-    (evidenceText !== undefined && ITF_FFL_PHRASE.test(evidenceText)) ||
-    hasOfficialItfFflUrl(source.url);
-
-  const evidence =
-    evidenceText === undefined ? {} : { evidenceText };
-
-  if (hasOflEvidence === hasItfFflEvidence) {
-    return {
-      class: "AMBIGUOUS",
-      sourceUrl: source.sourceUrl,
-      ambiguous: true,
-      redistributable: false,
-      ...evidence,
-    };
-  }
-
-  if (hasOflEvidence) {
-    return {
-      class: "OFL",
-      sourceUrl: source.sourceUrl,
-      ambiguous: false,
-      redistributable: true,
-      ...evidence,
-    };
-  }
+  const textSignal = classifyText(evidenceText);
+  const urlSignal = classifyUrl(url);
+  const decision = DECISION_TABLE[textSignal][urlSignal];
 
   return {
-    class: "ITF_FFL",
-    sourceUrl: source.sourceUrl,
-    ambiguous: false,
-    redistributable: false,
-    ...evidence,
+    class: decision,
+    sourceUrl: url.href,
+    ambiguous: decision === "AMBIGUOUS",
+    redistributable: decision === "OFL",
+    ...(evidenceText === undefined ? {} : { evidenceText }),
   };
 }
