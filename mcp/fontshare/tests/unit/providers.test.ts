@@ -388,6 +388,8 @@ describe("OfficialSiteProvider evidence extraction", () => {
   it.each([
     ["query", "https://www.fontshare.com/fonts/satoshi?redirected=true"],
     ["fragment", "https://www.fontshare.com/fonts/satoshi#redirected"],
+    ["bare query", "https://www.fontshare.com/fonts/satoshi?"],
+    ["bare fragment", "https://www.fontshare.com/fonts/satoshi#"],
   ])("rejects a final redirect URL containing a %s", async (_kind, finalUrl) => {
     const provider = new OfficialSiteProvider({
       fetch: async () =>
@@ -425,6 +427,8 @@ describe("OfficialSiteProvider evidence extraction", () => {
   it.each([
     ["query", "https://www.fontshare.com/fonts/satoshi?canonical=true"],
     ["fragment", "https://www.fontshare.com/fonts/satoshi#canonical"],
+    ["bare query", "https://www.fontshare.com/fonts/satoshi?"],
+    ["bare fragment", "https://www.fontshare.com/fonts/satoshi#"],
   ])("rejects canonical metadata containing a %s", async (_kind, canonicalUrl) => {
     const html = `
       <link rel="canonical" href="${canonicalUrl}">

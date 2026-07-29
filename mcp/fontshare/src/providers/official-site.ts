@@ -71,12 +71,18 @@ function parseFamilyReference(reference: string): string {
   return match[1];
 }
 
+function familyPageUrls(slug: string): readonly [string, string] {
+  const canonicalUrl = `${SITE_ORIGIN}/fonts/${encodeURIComponent(slug)}`;
+  return [canonicalUrl, `${canonicalUrl}/`];
+}
+
 function validateFinalUrl(response: Response, slug: string): void {
   if (response.url === "") {
     return;
   }
   const finalUrl = new URL(response.url);
-  const expectedPath = `/fonts/${slug}`;
+  const allowedUrls = familyPageUrls(slug);
+  const expectedPath = new URL(allowedUrls[0]).pathname;
   if (
     finalUrl.protocol !== "https:" ||
     finalUrl.origin !== SITE_ORIGIN ||
@@ -86,7 +92,8 @@ function validateFinalUrl(response: Response, slug: string): void {
     finalUrl.password !== "" ||
     finalUrl.search !== "" ||
     finalUrl.hash !== "" ||
-    (finalUrl.pathname !== expectedPath && finalUrl.pathname !== `${expectedPath}/`)
+    (finalUrl.pathname !== expectedPath && finalUrl.pathname !== `${expectedPath}/`) ||
+    !allowedUrls.includes(finalUrl.href)
   ) {
     throw new FontshareError(
       "PROVIDER_UNAVAILABLE",
@@ -130,11 +137,14 @@ function canonicalFamilyUrl(
     return undefined;
   }
   const url = new URL(urlValue);
+  const allowedUrls = familyPageUrls(slug);
   return url.search === "" &&
     url.hash === "" &&
     url.hostname === "www.fontshare.com" &&
-    (url.pathname === `/fonts/${slug}` || url.pathname === `/fonts/${slug}/`)
-    ? new URL(`/fonts/${slug}`, SITE_ORIGIN).href
+    (url.pathname === new URL(allowedUrls[0]).pathname ||
+      url.pathname === new URL(allowedUrls[1]).pathname) &&
+    allowedUrls.includes(url.href)
+    ? allowedUrls[0]
     : undefined;
 }
 
