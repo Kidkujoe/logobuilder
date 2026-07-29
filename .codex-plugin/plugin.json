@@ -1,0 +1,19 @@
+{
+  "name": "logo-builder",
+  "version": "0.2.0",
+  "description": "Research-led logo design with brand references and safe Fontshare typography tooling.",
+  "author": {
+    "name": "Admin"
+  },
+  "interface": {
+    "displayName": "Logo Builder",
+    "shortDescription": "Build and evaluate complete logo systems",
+    "longDescription": "Research-led logo identity design with safe Fontshare discovery, licensing, download, and specimen tooling.",
+    "developerName": "Admin",
+    "category": "Design",
+    "capabilities": ["Skills", "MCP"],
+    "defaultPrompt": "Use Logo Builder to create or refine a research-led logo system."
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

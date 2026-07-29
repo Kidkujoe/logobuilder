@@ -1,0 +1,4 @@
+interface:
+  display_name: "Logo Builder"
+  short_description: "Create evidence-led, production-ready logo systems"
+  default_prompt: "Use $logo-builder to create a brand-faithful, validated logo system."
