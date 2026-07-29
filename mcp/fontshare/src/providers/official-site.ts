@@ -84,6 +84,8 @@ function validateFinalUrl(response: Response, slug: string): void {
     finalUrl.port !== "" ||
     finalUrl.username !== "" ||
     finalUrl.password !== "" ||
+    finalUrl.search !== "" ||
+    finalUrl.hash !== "" ||
     (finalUrl.pathname !== expectedPath && finalUrl.pathname !== `${expectedPath}/`)
   ) {
     throw new FontshareError(
@@ -128,7 +130,9 @@ function canonicalFamilyUrl(
     return undefined;
   }
   const url = new URL(urlValue);
-  return url.hostname === "www.fontshare.com" &&
+  return url.search === "" &&
+    url.hash === "" &&
+    url.hostname === "www.fontshare.com" &&
     (url.pathname === `/fonts/${slug}` || url.pathname === `/fonts/${slug}/`)
     ? new URL(`/fonts/${slug}`, SITE_ORIGIN).href
     : undefined;

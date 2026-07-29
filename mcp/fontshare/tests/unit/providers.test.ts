@@ -385,6 +385,25 @@ describe("OfficialSiteProvider evidence extraction", () => {
     });
   });
 
+  it.each([
+    ["query", "https://www.fontshare.com/fonts/satoshi?redirected=true"],
+    ["fragment", "https://www.fontshare.com/fonts/satoshi#redirected"],
+  ])("rejects a final redirect URL containing a %s", async (_kind, finalUrl) => {
+    const provider = new OfficialSiteProvider({
+      fetch: async () =>
+        response(await fixture("family-page.html"), {
+          headers: { "content-type": "text/html" },
+          url: finalUrl,
+        }),
+      clock,
+    });
+
+    await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: "official-site", retryable: false },
+    });
+  });
+
   it("drops suffix-host metadata links and rejects an untrusted canonical URL", async () => {
     const html = `
       <link rel="canonical" href="https://www.fontshare.com.evil.test/fonts/satoshi">
@@ -400,6 +419,43 @@ describe("OfficialSiteProvider evidence extraction", () => {
 
     await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_SCHEMA_CHANGED",
+    });
+  });
+
+  it.each([
+    ["query", "https://www.fontshare.com/fonts/satoshi?canonical=true"],
+    ["fragment", "https://www.fontshare.com/fonts/satoshi#canonical"],
+  ])("rejects canonical metadata containing a %s", async (_kind, canonicalUrl) => {
+    const html = `
+      <link rel="canonical" href="${canonicalUrl}">
+      <meta property="og:title" content="Satoshi">
+    `;
+    const provider = new OfficialSiteProvider({
+      fetch: async () =>
+        response(html, { headers: { "content-type": "text/html" } }),
+      clock,
+    });
+
+    await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+      details: { provider: "official-site", retryable: false },
+    });
+  });
+
+  it("accepts one trailing slash and normalizes it to the canonical family URL", async () => {
+    const html =
+      '<link rel="canonical" href="/fonts/satoshi/"><meta property="og:title" content="Satoshi">';
+    const provider = new OfficialSiteProvider({
+      fetch: async () =>
+        response(html, {
+          headers: { "content-type": "text/html" },
+          url: "https://www.fontshare.com/fonts/satoshi/",
+        }),
+      clock,
+    });
+
+    await expect(provider.getFamilyEvidence("satoshi")).resolves.toMatchObject({
+      family: { familyUrl: "https://www.fontshare.com/fonts/satoshi" },
     });
   });
 
