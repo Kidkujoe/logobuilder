@@ -1,5 +1,7 @@
 node_modules/
 dist/
+!mcp/fontshare/dist/
+!mcp/fontshare/dist/**
 coverage/
 .fonts/
 *.log
