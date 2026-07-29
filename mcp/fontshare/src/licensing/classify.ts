@@ -3,12 +3,12 @@ import type { LicenseEvidence } from "../schemas.js";
 type EvidenceSignal = "OFL" | "ITF_FFL" | "UNKNOWN" | "ABSENT";
 type LicenseDecision = LicenseEvidence["class"];
 
-const TEXT_SIGNALS: Readonly<Record<string, EvidenceSignal>> = {
-  "sil open font license 1.1": "OFL",
-  "itf free font license": "ITF_FFL",
-  "licensed under: sil open font license 1.1": "OFL",
-  "licensed under: itf free font license": "ITF_FFL",
-};
+const TEXT_SIGNALS: ReadonlyMap<string, EvidenceSignal> = new Map([
+  ["sil open font license 1.1", "OFL"],
+  ["itf free font license", "ITF_FFL"],
+  ["licensed under: sil open font license 1.1", "OFL"],
+  ["licensed under: itf free font license", "ITF_FFL"],
+]);
 
 const OFL_URLS = new Set([
   "https://openfontlicense.org/",
@@ -82,7 +82,7 @@ function classifyText(evidenceText: string | undefined): EvidenceSignal {
     return "ABSENT";
   }
 
-  return TEXT_SIGNALS[evidenceText.toLowerCase()] ?? "UNKNOWN";
+  return TEXT_SIGNALS.get(evidenceText.toLowerCase()) ?? "UNKNOWN";
 }
 
 function classifyUrl(url: URL): EvidenceSignal {

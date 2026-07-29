@@ -122,6 +122,42 @@ describe("classifyLicense decision table", () => {
 });
 
 describe("controlled license text classification", () => {
+  it.each(["__proto__", "constructor", "toString"])(
+    "treats inherited object key %s as unknown evidence",
+    (licenseText) => {
+      expect(() => classifyLicense(licenseText, neutralSource)).not.toThrow();
+      expect(classifyLicense(licenseText, neutralSource)).toMatchObject({
+        class: "AMBIGUOUS",
+        ambiguous: true,
+        redistributable: false,
+      });
+    },
+  );
+
+  it("conservatively handles arbitrary non-allowlisted evidence strings", () => {
+    const arbitraryEvidence = [
+      "hasOwnProperty",
+      "valueOf",
+      "__defineGetter__",
+      "prototype",
+      "[object Object]",
+      "sil-open-font-license-1.1",
+      "ITF_FREE_FONT_LICENSE",
+      "SIL Open Font License 1.1\u200b",
+      ...Array.from(
+        { length: 8 },
+        (_, index) => `arbitrary-license-token-${index.toString(16)}`,
+      ),
+    ];
+
+    for (const licenseText of arbitraryEvidence) {
+      expect(() => classifyLicense(licenseText, neutralSource)).not.toThrow();
+      const result = classifyLicense(licenseText, neutralSource);
+      expect(result.class).toBe("AMBIGUOUS");
+      expect(result.redistributable).toBe(false);
+    }
+  });
+
   it.each([
     "SIL Open Font License 1.1",
     "  sil   OPEN font\nlicense 1.1  ",
