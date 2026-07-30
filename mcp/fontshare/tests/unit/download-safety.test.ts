@@ -310,6 +310,19 @@ function woff2Container(
   return bytes;
 }
 
+function appendWoff2Trailing(
+  container: Uint8Array,
+  trailing: Uint8Array,
+): Uint8Array {
+  const bytes = new Uint8Array(
+    container.byteLength + trailing.byteLength,
+  );
+  bytes.set(container);
+  bytes.set(trailing, container.byteLength);
+  new DataView(bytes.buffer).setUint32(8, bytes.byteLength);
+  return bytes;
+}
+
 describe("resolveInsideProject", () => {
   it("returns a stable error for malformed runtime path input", async () => {
     await expect(
@@ -1130,6 +1143,48 @@ describe("font binary validation", () => {
     );
 
     expect(detectFontFormat(bytes)).toBe("woff2");
+  });
+
+  it("accepts exact zero padding through the aligned WOFF2 compressed end", () => {
+    const base = woff2Container([
+      { tagIndex: 0, transformVersion: 0 },
+    ]);
+    const paddingLength = aligned4(base.byteLength) - base.byteLength;
+    expect(paddingLength).toBeGreaterThan(0);
+
+    expect(
+      detectFontFormat(
+        appendWoff2Trailing(base, new Uint8Array(paddingLength)),
+      ),
+    ).toBe("woff2");
+  });
+
+  it.each([
+    {
+      label: "nonzero alignment padding",
+      trailing: (paddingLength: number) => {
+        const trailing = new Uint8Array(paddingLength);
+        trailing[trailing.byteLength - 1] = 1;
+        return trailing;
+      },
+    },
+    {
+      label: "excess zero trailing data",
+      trailing: (paddingLength: number) =>
+        new Uint8Array(paddingLength + 1),
+    },
+  ])("rejects WOFF2 $label", ({ trailing }) => {
+    const base = woff2Container([
+      { tagIndex: 0, transformVersion: 0 },
+    ]);
+    const paddingLength = aligned4(base.byteLength) - base.byteLength;
+    expect(paddingLength).toBeGreaterThan(0);
+
+    expect(() =>
+      detectFontFormat(
+        appendWoff2Trailing(base, trailing(paddingLength)),
+      ),
+    ).toThrow(expectCode("UNSUPPORTED_FONT_FORMAT"));
   });
 
   it("accepts an individually encoded WOFF2 pair with an intervening table", () => {

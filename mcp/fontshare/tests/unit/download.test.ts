@@ -9,7 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { deflateRawSync } from "node:zlib";
+import { brotliCompressSync, deflateRawSync } from "node:zlib";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -185,6 +185,27 @@ function utf16be(value: string): Buffer {
   return Buffer.from(
     [...value].flatMap((character) => [0, character.charCodeAt(0)]),
   );
+}
+
+function validPaddedWoff2(): Uint8Array {
+  const directory = new Uint8Array([0, 1]);
+  const compressed = brotliCompressSync(new Uint8Array([0]));
+  const compressedEnd = 48 + directory.byteLength + compressed.byteLength;
+  const length = Math.ceil(compressedEnd / 4) * 4;
+  if (length === compressedEnd) {
+    throw new Error("The WOFF2 fixture did not require alignment padding");
+  }
+  const bytes = new Uint8Array(length);
+  bytes.set(new TextEncoder().encode("wOF2"));
+  const header = new DataView(bytes.buffer);
+  header.setUint32(4, 0x00010000);
+  header.setUint32(8, bytes.byteLength);
+  header.setUint16(12, 1);
+  header.setUint32(16, 32);
+  header.setUint32(20, compressed.byteLength);
+  bytes.set(directory, 48);
+  bytes.set(compressed, 48 + directory.byteLength);
+  return bytes;
 }
 
 function validTtf(
@@ -1627,6 +1648,38 @@ describe("downloadFont extraction and placement", () => {
                     fullName: "Satoshi Variable",
                     postscriptName: "Satoshi-Variable",
                   }),
+                },
+                {
+                  name: "Satoshi-Regular.ttf",
+                  bytes: validTtf(),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
+  });
+
+  it("does not reject an unselected padded WOFF2 before matching the requested file", async () => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              zip([
+                {
+                  name: "Satoshi-Variable.woff2",
+                  bytes: validPaddedWoff2(),
                 },
                 {
                   name: "Satoshi-Regular.ttf",

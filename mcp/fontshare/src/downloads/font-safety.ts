@@ -665,6 +665,16 @@ function validWoff2(bytes: Uint8Array, maxBytes: number): boolean {
   if (metadata === false || privateData === false) {
     return false;
   }
+  if (metadata === undefined && privateData === undefined) {
+    if (compressedEnd === length) {
+      return true;
+    }
+    const paddedEnd = aligned4(compressedEnd);
+    return (
+      paddedEnd === length &&
+      zeroFilled(bytes, compressedEnd, paddedEnd)
+    );
+  }
 
   let finalEnd = compressedEnd;
   if (metadata !== undefined) {
