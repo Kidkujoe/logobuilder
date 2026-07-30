@@ -159,6 +159,7 @@ export function verifyLicenseEvidence(input: unknown): LicenseEvidence {
     derived.class !== approvedClass ||
     parsed.data.class !== derived.class ||
     parsed.data.ambiguous ||
+    parsed.data.retrievedAt === undefined ||
     (parsed.data.redistributable !== undefined &&
       parsed.data.redistributable !== derived.redistributable)
   ) {

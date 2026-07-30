@@ -172,10 +172,18 @@ async function inspectMetadata(
       : { evidenceText: license.evidenceText }),
     retrievedAt: license.retrievedAt,
   });
+  const expectedDownloadUrl =
+    `https://api.fontshare.com/v2/fonts/download/${provenance.familyId}`;
   if (
+    !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(provenance.familyId) ||
+    provenance.provider !== "api" ||
+    provenance.sourceUrl !== expectedDownloadUrl ||
     license.familyId !== provenance.familyId ||
     license.class !== provenance.license.class ||
-    license.sourceUrl !== provenance.license.sourceUrl
+    license.sourceUrl !== provenance.license.sourceUrl ||
+    license.retrievedAt !== provenance.license.retrievedAt ||
+    license.redistributable !== provenance.license.redistributable ||
+    license.evidenceText !== provenance.license.evidenceText
   ) {
     throw new Error("license metadata did not match provenance");
   }

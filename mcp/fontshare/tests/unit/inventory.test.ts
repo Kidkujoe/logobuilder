@@ -267,6 +267,61 @@ describe("listDownloadedFonts", () => {
     ]);
   });
 
+  it.each([
+    ["provider", { provider: "official-site" }],
+    [
+      "download source",
+      { sourceUrl: "https://api.fontshare.com/v2/fonts/download/other" },
+    ],
+    [
+      "license retrieval timestamp",
+      {
+        license: {
+          ...provenance("verified", []).license,
+          retrievedAt: "2026-07-29T09:00:00.000Z",
+        },
+      },
+    ],
+  ])("marks forged or mismatched %s metadata malformed", async (_label, patch) => {
+    const projectRoot = await projectDirectory();
+    const directory = await familyDirectory(projectRoot, "verified");
+    const bytes = new TextEncoder().encode("font");
+    const file = downloadedFile("Verified-Regular.ttf", bytes);
+    const forged = Object.assign(provenance("verified", [file]), patch);
+    await writeFile(path.join(directory, file.relativePath), bytes);
+    await writeMetadata(directory, forged);
+
+    const result = await listDownloadedFonts(
+      { projectRoot },
+      { clock: () => new Date("2026-07-30T10:00:00.000Z") },
+    );
+
+    expect(result.inventory.families).toEqual([]);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/verified.*malformed/i),
+    ]);
+  });
+
+  it("requires the inventory family identity to remain a canonical API slug", async () => {
+    const projectRoot = await projectDirectory();
+    const directory = await familyDirectory(projectRoot, "uppercase");
+    const bytes = new TextEncoder().encode("font");
+    const file = downloadedFile("Uppercase-Regular.ttf", bytes);
+    const metadata = provenance("Uppercase", [file]);
+    await writeFile(path.join(directory, file.relativePath), bytes);
+    await writeMetadata(directory, metadata);
+
+    const result = await listDownloadedFonts(
+      { projectRoot },
+      { clock: () => new Date("2026-07-30T10:00:00.000Z") },
+    );
+
+    expect(result.inventory.families).toEqual([]);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/uppercase.*malformed/i),
+    ]);
+  });
+
   it("does not follow a symlinked family directory", async () => {
     const projectRoot = await projectDirectory();
     const outside = path.join(path.dirname(projectRoot), "outside-family");

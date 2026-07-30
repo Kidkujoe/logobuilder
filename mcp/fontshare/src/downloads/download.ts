@@ -172,13 +172,23 @@ export type FontPackagingPolicy = Readonly<{
 }>;
 
 function isSubstantiveOflNotice(text: string): boolean {
+  const normalized = text
+    .normalize("NFKC")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+  const authoritativeClauses = [
+    "sil open font license version 1.1 - 26 february 2007",
+    "\"font software\" refers to the set of files released by the copyright holder(s) under this license and clearly marked as such",
+    "1) neither the font software nor any of its individual components, in original or modified versions, may be sold by itself",
+    "2) original or modified versions of the font software may be bundled, redistributed and/or sold with any software, provided that each copy contains the above copyright notice and this license",
+    "3) no modified version of the font software may use the reserved font name(s) unless explicit written permission is granted by the corresponding copyright holder",
+    "4) the name(s) of the copyright holder(s) or the author(s) of the font software shall not be used to promote, endorse or advertise any modified version",
+    "5) the font software, modified or unmodified, in part or in whole, must be distributed entirely under this license, and must not be distributed under any other license",
+    "the font software is provided \"as is\", without warranty of any kind, express or implied",
+  ];
   return (
-    text.length >= 500 &&
-    /\bsil open font license\s+version\s+1[.]1\b/i.test(text) &&
-    /\bpermission\s*&\s*conditions\b/i.test(text) &&
-    /\bpermission is hereby granted, free of charge\b/i.test(text) &&
-    /\bfont software\b/i.test(text) &&
-    /\btermination\b/i.test(text)
+    normalized.length >= 3_000 &&
+    authoritativeClauses.every((clause) => normalized.includes(clause))
   );
 }
 
@@ -456,6 +466,8 @@ function assertSelectedStyleSemantics(
   semantics: DecodedFontSemantics,
   style: FontStyle,
   familyName: string,
+  familyAxes: FontFamily["variableAxes"],
+  familyFeatures: FontFamily["features"],
 ): void {
   const expectedStyle = expectedSemanticStyle(style);
   const familyToken = comparisonToken(familyName);
@@ -552,7 +564,9 @@ function assertSelectedStyleSemantics(
       { styleId: style.id },
     );
   }
-  if (style.axes !== undefined) {
+  const declaredAxes =
+    style.axes ?? (style.variable === true ? familyAxes : undefined);
+  if (declaredAxes !== undefined) {
     const decodedByNormalizedTag = new Map<
       string,
       DecodedFontSemantics["axes"][string]
@@ -572,8 +586,8 @@ function assertSelectedStyleSemantics(
     const expectedTags = new Set<string>();
     const axesAgree =
       decodedTagsAreExact &&
-      decodedAxes.length === style.axes.length &&
-      style.axes.every((axis) => {
+      decodedAxes.length === declaredAxes.length &&
+      declaredAxes.every((axis) => {
         const normalizedTag = normalizedAxisTag(axis.tag);
         if (
           normalizedTag === undefined ||
@@ -606,10 +620,13 @@ function assertSelectedStyleSemantics(
       );
     }
   }
+  const declaredFeatures = new Set([
+    ...(familyFeatures ?? []),
+    ...(style.features ?? []),
+  ]);
   if (
-    style.features !== undefined &&
-    !style.features.every((feature) =>
-      semantics.features.includes(feature),
+    [...declaredFeatures].some(
+      (feature) => !semantics.features.includes(feature),
     )
   ) {
     throw blocked(
@@ -680,7 +697,21 @@ function verifiedRequest(
       { familyId: parsed.data.id },
     );
   }
+  if (parsed.data.provider !== "api") {
+    throw new FontshareError(
+      "DOWNLOAD_NOT_OFFICIAL",
+      "The family download evidence did not come from the canonical API provider.",
+      { familyId: parsed.data.id, provider: parsed.data.provider },
+    );
+  }
   const license = verifyLicenseEvidence(parsed.data.license);
+  if (license.retrievedAt !== parsed.data.retrievedAt) {
+    throw new FontshareError(
+      "LICENSE_AMBIGUOUS",
+      "The license evidence was not bound to the provider family observation.",
+      { familyId: parsed.data.id },
+    );
+  }
   return {
     ...request,
     family: {
@@ -823,6 +854,9 @@ async function fetchArchive(
     try {
       response = await dependencies.fetch(current, {
         method: "GET",
+        headers: {
+          accept: "application/zip, application/octet-stream",
+        },
         redirect: "manual",
         signal,
       });
@@ -1054,7 +1088,6 @@ function isDiscardedAncillary(
     return true;
   }
   return (
-    (segments.length === 1 || webLocation) &&
     /^readme(?:[-_ ].*)?\.(?:txt|md)$/i.test(basename) &&
     file.bytes.byteLength <= MAX_NOTICE_BYTES
   );
@@ -1078,6 +1111,8 @@ function classifyExtractedFiles(
   styles: readonly FontStyle[],
   familyName: string,
   familyStyles: readonly FontStyle[],
+  familyAxes: FontFamily["variableAxes"],
+  familyFeatures: FontFamily["features"],
 ): Readonly<{
   selected: SelectedFont[];
   notices: LicenseMetadata["notices"];
@@ -1118,7 +1153,13 @@ function classifyExtractedFiles(
             { styleId: style.id, format },
           );
         }
-        assertSelectedStyleSemantics(semantics, style, familyName);
+        assertSelectedStyleSemantics(
+          semantics,
+          style,
+          familyName,
+          familyAxes,
+          familyFeatures,
+        );
         const outputName = path.posix.basename(file.archiveName);
         const candidate: SelectedFont = {
           ...file,
@@ -1127,11 +1168,20 @@ function classifyExtractedFiles(
           styleId: style.id,
         };
         const duplicateIndex = selected.findIndex(
-          (current) =>
-            current.outputName.normalize("NFC").toLowerCase() ===
-            outputName.normalize("NFC").toLowerCase(),
+          (current) => current.styleId === candidate.styleId,
         );
         if (duplicateIndex === -1) {
+          if (
+            selected.some(
+              (current) =>
+                current.outputName.normalize("NFC").toLowerCase() ===
+                outputName.normalize("NFC").toLowerCase(),
+            )
+          ) {
+            throw blocked(
+              "Different selected styles collided at one output name.",
+            );
+          }
           selected.push(candidate);
         } else {
           const duplicate = selected[duplicateIndex]!;
@@ -1301,15 +1351,35 @@ async function captureOwnedStageDestination(
 ): Promise<PlacedFile | undefined> {
   try {
     const identity = await lstat(stage.destinationPath);
-    return sameInode(stage.identity, identity) &&
-      (identityBeforePlacement === undefined ||
-        !sameInode(identityBeforePlacement, identity))
-      ? {
-          path: stage.destinationPath,
-          hash: stage.hash,
-          identity,
-        }
-      : undefined;
+    const newlyPublished =
+      identityBeforePlacement === undefined ||
+      !sameInode(identityBeforePlacement, identity);
+    if (
+      !newlyPublished ||
+      !identity.isFile() ||
+      identity.isSymbolicLink()
+    ) {
+      return undefined;
+    }
+    if (
+      !sameInode(stage.identity, identity) &&
+      (await checkNoOverwrite(
+        stage.destinationPath,
+        stage.hash,
+        stage.bytes,
+      )) !== "already-present"
+    ) {
+      return undefined;
+    }
+    const after = await lstat(stage.destinationPath);
+    if (!sameIdentity(identity, after)) {
+      return undefined;
+    }
+    return {
+      path: stage.destinationPath,
+      hash: stage.hash,
+      identity: after,
+    };
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw blocked(
@@ -1617,6 +1687,8 @@ export async function downloadFont(
       styles,
       verified.family.name,
       verified.family.styles,
+      verified.family.variableAxes,
+      verified.family.features,
     );
     const relativeDestination =
       verified.destination ??
@@ -1755,10 +1827,19 @@ export async function downloadFont(
         stage,
         identityBeforePlacement,
       );
-      if (owned !== undefined) placed.push(owned);
+      const linkedOwnership =
+        owned !== undefined && sameInode(stage.identity, owned.identity)
+          ? owned
+          : undefined;
+      if (outcome === "placed") {
+        if (linkedOwnership !== undefined) placed.push(linkedOwnership);
+      } else if (owned !== undefined) {
+        placed.push(owned);
+      }
       if (
         (outcome !== "placed" && outcome !== "already-present") ||
-        (outcome === "placed") !== (owned !== undefined)
+        (outcome === "placed") !== (linkedOwnership !== undefined) ||
+        (outcome === "already-present" && owned !== undefined)
       ) {
         throw blocked(
           "A placement dependency returned an invalid ownership result.",
@@ -1777,8 +1858,8 @@ export async function downloadFont(
       const finalIdentity = await lstat(stage.destinationPath);
       if (outcome === "placed") {
         if (
-          owned === undefined ||
-          !sameIdentity(owned.identity, finalIdentity)
+          linkedOwnership === undefined ||
+          !sameIdentity(linkedOwnership.identity, finalIdentity)
         ) {
           throw blocked(
             "A newly placed file changed identity before it could be recorded.",
