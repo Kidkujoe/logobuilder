@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import {
+  brotliDecompressSync,
+  inflateSync,
+} from "node:zlib";
 
 import { FontshareError } from "../errors.js";
 
@@ -7,6 +11,10 @@ export type FontFormat = "ttf" | "otf" | "woff" | "woff2";
 export const MAX_FONT_BINARY_BYTES = 32 * 1024 * 1024;
 
 type ByteRange = Readonly<{ start: number; end: number }>;
+type DecompressionResult = Readonly<{
+  buffer: Uint8Array;
+  engine: Readonly<{ bytesWritten: number }>;
+}>;
 
 const WOFF2_KNOWN_TAGS = Object.freeze([
   "cmap",
@@ -86,11 +94,23 @@ function tagValue(tag: string): number {
 const GLYF_TAG = tagValue("glyf");
 const LOCA_TAG = tagValue("loca");
 const HMTX_TAG = tagValue("hmtx");
+const HHEA_TAG = tagValue("hhea");
+const MAXP_TAG = tagValue("maxp");
+const TTCF_TAG = tagValue("ttcf");
+
+type Woff2TransformKind = "null" | "transformed";
+
+type Woff2TableRecord = Readonly<{
+  tag: number;
+  transformKind: Woff2TransformKind;
+  streamOffset: number;
+  streamLength: number;
+}>;
 
 function woff2TransformKind(
   tag: number,
   version: number,
-): "null" | "transformed" | undefined {
+): Woff2TransformKind | undefined {
   if (tag === GLYF_TAG || tag === LOCA_TAG) {
     return version === 0
       ? "transformed"
@@ -152,6 +172,67 @@ function rangesDoNotOverlap(ranges: readonly ByteRange[]): boolean {
   );
 }
 
+function zeroFilled(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): boolean {
+  if (start < 0 || end < start || end > bytes.byteLength) {
+    return false;
+  }
+  for (let index = start; index < end; index += 1) {
+    if (bytes[index] !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validInflatedTable(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  expectedLength: number,
+): boolean {
+  const compressed = bytes.subarray(start, end);
+  try {
+    const decoded = inflateSync(compressed, {
+      info: true,
+      maxOutputLength: expectedLength,
+    }) as unknown as DecompressionResult;
+    return (
+      decoded.buffer.byteLength === expectedLength &&
+      decoded.engine.bytesWritten === compressed.byteLength
+    );
+  } catch {
+    return false;
+  }
+}
+
+function decompressBrotliExactly(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  expectedLength: number,
+): Uint8Array | undefined {
+  const compressed = bytes.subarray(start, end);
+  try {
+    const decoded = brotliDecompressSync(compressed, {
+      info: true,
+      maxOutputLength: expectedLength,
+    }) as unknown as DecompressionResult;
+    if (
+      decoded.buffer.byteLength !== expectedLength ||
+      decoded.engine.bytesWritten !== compressed.byteLength
+    ) {
+      return undefined;
+    }
+    return decoded.buffer;
+  } catch {
+    return undefined;
+  }
+}
+
 function validSfnt(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 12) {
     return false;
@@ -209,7 +290,7 @@ function optionalBlock(
   return validRange(offset, length, containerLength, minimumStart) ?? false;
 }
 
-function validWoff(bytes: Uint8Array): boolean {
+function validWoff(bytes: Uint8Array, maxBytes: number): boolean {
   if (bytes.byteLength < 44) {
     return false;
   }
@@ -233,9 +314,17 @@ function validWoff(bytes: Uint8Array): boolean {
     return false;
   }
 
-  const ranges: ByteRange[] = [];
+  const records: Array<
+    Readonly<{
+      tag: number;
+      range: ByteRange;
+      compressedLength: number;
+      originalLength: number;
+    }>
+  > = [];
   const tags = new Set<number>();
   let calculatedSfntSize = 12 + tables * 16;
+  let previousTag = -1;
   for (let index = 0; index < tables; index += 1) {
     const record = 44 + index * 20;
     const tag = header.getUint32(record);
@@ -250,6 +339,7 @@ function validWoff(bytes: Uint8Array): boolean {
     );
     if (
       tags.has(tag) ||
+      tag <= previousTag ||
       offset % 4 !== 0 ||
       compressedLength === 0 ||
       originalLength === 0 ||
@@ -259,17 +349,59 @@ function validWoff(bytes: Uint8Array): boolean {
       return false;
     }
     tags.add(tag);
-    ranges.push(range);
+    previousTag = tag;
+    records.push({
+      tag,
+      range,
+      compressedLength,
+      originalLength,
+    });
     calculatedSfntSize += aligned4(originalLength);
+    if (
+      !Number.isSafeInteger(calculatedSfntSize) ||
+      calculatedSfntSize > maxBytes
+    ) {
+      return false;
+    }
   }
-  if (
-    totalSfntSize !== calculatedSfntSize ||
-    !rangesDoNotOverlap(ranges)
-  ) {
+  if (totalSfntSize !== calculatedSfntSize) {
     return false;
   }
 
-  const dataEnd = Math.max(directoryEnd, ...ranges.map((range) => range.end));
+  let dataEnd = aligned4(directoryEnd);
+  for (const record of [...records].sort(
+    (left, right) => left.range.start - right.range.start,
+  )) {
+    if (record.range.start !== dataEnd) {
+      return false;
+    }
+    if (
+      record.compressedLength < record.originalLength &&
+      !validInflatedTable(
+        bytes,
+        record.range.start,
+        record.range.end,
+        record.originalLength,
+      )
+    ) {
+      return false;
+    }
+    if (
+      record.compressedLength === record.originalLength &&
+      record.range.end - record.range.start !== record.originalLength
+    ) {
+      return false;
+    }
+    const paddedEnd = aligned4(record.range.end);
+    if (
+      paddedEnd > length ||
+      !zeroFilled(bytes, record.range.end, paddedEnd)
+    ) {
+      return false;
+    }
+    dataEnd = paddedEnd;
+  }
+
   const metadataOffset = header.getUint32(24);
   const metadataLength = header.getUint32(28);
   const metadataOriginalLength = header.getUint32(32);
@@ -296,12 +428,25 @@ function validWoff(bytes: Uint8Array): boolean {
   if (metadata === false || privateData === false) {
     return false;
   }
-  const allRanges = [
-    ...ranges,
-    ...(metadata === undefined ? [] : [metadata]),
-    ...(privateData === undefined ? [] : [privateData]),
-  ];
-  return rangesDoNotOverlap(allRanges);
+
+  let finalEnd = dataEnd;
+  if (metadata !== undefined) {
+    if (metadata.start !== finalEnd) {
+      return false;
+    }
+    finalEnd = metadata.end;
+  }
+  if (privateData !== undefined) {
+    const privateStart = aligned4(finalEnd);
+    if (
+      privateData.start !== privateStart ||
+      !zeroFilled(bytes, finalEnd, privateStart)
+    ) {
+      return false;
+    }
+    finalEnd = privateData.end;
+  }
+  return finalEnd === length;
 }
 
 function readUIntBase128(
@@ -329,7 +474,7 @@ function readUIntBase128(
   return undefined;
 }
 
-function validWoff2(bytes: Uint8Array): boolean {
+function validWoff2(bytes: Uint8Array, maxBytes: number): boolean {
   if (bytes.byteLength < 48) {
     return false;
   }
@@ -339,23 +484,31 @@ function validWoff2(bytes: Uint8Array): boolean {
     bytes.byteLength,
   );
   const length = header.getUint32(8);
+  const flavor = header.getUint32(4);
   const tables = header.getUint16(12);
   const reserved = header.getUint16(14);
   const totalSfntSize = header.getUint32(16);
   const totalCompressedSize = header.getUint32(20);
+  const minimumSfntSize = 12 + tables * 16;
   if (
     length !== bytes.byteLength ||
+    flavor === TTCF_TAG ||
     tables < 1 ||
     tables > 4096 ||
     reserved !== 0 ||
-    totalCompressedSize < 1
+    totalCompressedSize < 1 ||
+    totalSfntSize < minimumSfntSize ||
+    totalSfntSize % 4 !== 0 ||
+    totalSfntSize > maxBytes
   ) {
     return false;
   }
 
   let cursor = 48;
-  let calculatedSfntSize = 12 + tables * 16;
+  let referencedSfntSize = minimumSfntSize;
+  let transformedStreamLength = 0;
   const tags = new Set<number>();
+  const records: Woff2TableRecord[] = [];
   for (let index = 0; index < tables; index += 1) {
     if (cursor >= length) {
       return false;
@@ -387,31 +540,105 @@ function validWoff2(bytes: Uint8Array): boolean {
       return false;
     }
     cursor = original.next;
-    calculatedSfntSize += aligned4(original.value);
+    referencedSfntSize += aligned4(original.value);
+    if (
+      !Number.isSafeInteger(referencedSfntSize) ||
+      referencedSfntSize > maxBytes
+    ) {
+      return false;
+    }
 
     const transformKind = woff2TransformKind(tag, transformVersion);
     if (transformKind === undefined) {
       return false;
     }
+    let streamLength = original.value;
     if (transformKind === "transformed") {
       const transformedLength = readUIntBase128(bytes, cursor);
       if (transformedLength === undefined) {
         return false;
       }
-      if (tag === LOCA_TAG && transformedLength.value !== 0) {
+      if (
+        (tag === LOCA_TAG && transformedLength.value !== 0) ||
+        (tag !== LOCA_TAG && transformedLength.value === 0)
+      ) {
         return false;
       }
+      streamLength = transformedLength.value;
       cursor = transformedLength.next;
     }
+    if (
+      streamLength > maxBytes - transformedStreamLength
+    ) {
+      return false;
+    }
+    records.push({
+      tag,
+      transformKind,
+      streamOffset: transformedStreamLength,
+      streamLength,
+    });
+    transformedStreamLength += streamLength;
   }
   if (
-    totalSfntSize !== calculatedSfntSize ||
+    transformedStreamLength < 1 ||
     totalCompressedSize > length - cursor
   ) {
     return false;
   }
 
+  const glyfIndex = records.findIndex((record) => record.tag === GLYF_TAG);
+  const locaIndex = records.findIndex((record) => record.tag === LOCA_TAG);
+  if ((glyfIndex === -1) !== (locaIndex === -1)) {
+    return false;
+  }
+  if (glyfIndex !== -1 && locaIndex !== -1) {
+    const glyf = records[glyfIndex]!;
+    const loca = records[locaIndex]!;
+    if (
+      glyfIndex >= locaIndex ||
+      glyf.transformKind !== loca.transformKind
+    ) {
+      return false;
+    }
+  }
+
+  const hmtx = records.find(
+    (record) =>
+      record.tag === HMTX_TAG &&
+      record.transformKind === "transformed",
+  );
+  if (
+    hmtx !== undefined &&
+    (glyfIndex === -1 ||
+      locaIndex === -1 ||
+      !tags.has(HHEA_TAG) ||
+      !tags.has(MAXP_TAG))
+  ) {
+    return false;
+  }
+
   const compressedEnd = cursor + totalCompressedSize;
+  const decompressed = decompressBrotliExactly(
+    bytes,
+    cursor,
+    compressedEnd,
+    transformedStreamLength,
+  );
+  if (decompressed === undefined) {
+    return false;
+  }
+  if (hmtx !== undefined) {
+    const flags = decompressed[hmtx.streamOffset];
+    if (
+      flags === undefined ||
+      flags === 0 ||
+      (flags & 0xfc) !== 0
+    ) {
+      return false;
+    }
+  }
+
   const metadataOffset = header.getUint32(28);
   const metadataLength = header.getUint32(32);
   const metadataOriginalLength = header.getUint32(36);
@@ -438,17 +665,28 @@ function validWoff2(bytes: Uint8Array): boolean {
   if (metadata === false || privateData === false) {
     return false;
   }
-  const trailing = [
-    ...(metadata === undefined ? [] : [metadata]),
-    ...(privateData === undefined ? [] : [privateData]),
-  ];
-  if (!rangesDoNotOverlap(trailing)) {
-    return false;
+
+  let finalEnd = compressedEnd;
+  if (metadata !== undefined) {
+    const metadataStart = aligned4(finalEnd);
+    if (
+      metadata.start !== metadataStart ||
+      !zeroFilled(bytes, finalEnd, metadataStart)
+    ) {
+      return false;
+    }
+    finalEnd = metadata.end;
   }
-  const finalEnd = Math.max(
-    compressedEnd,
-    ...trailing.map((range) => range.end),
-  );
+  if (privateData !== undefined) {
+    const privateStart = aligned4(finalEnd);
+    if (
+      privateData.start !== privateStart ||
+      !zeroFilled(bytes, finalEnd, privateStart)
+    ) {
+      return false;
+    }
+    finalEnd = privateData.end;
+  }
   return finalEnd === length;
 }
 
@@ -486,13 +724,13 @@ export function detectFontFormat(
   }
   if (
     hasMagic(bytes, [0x77, 0x4f, 0x46, 0x46]) &&
-    validWoff(bytes)
+    validWoff(bytes, MAX_FONT_BINARY_BYTES)
   ) {
     return "woff";
   }
   if (
     hasMagic(bytes, [0x77, 0x4f, 0x46, 0x32]) &&
-    validWoff2(bytes)
+    validWoff2(bytes, MAX_FONT_BINARY_BYTES)
   ) {
     return "woff2";
   }

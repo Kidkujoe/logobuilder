@@ -10,6 +10,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import {
+  brotliCompressSync,
+  deflateSync,
+} from "node:zlib";
 
 import {
   afterEach,
@@ -76,11 +80,15 @@ function fakeResponse(
   return {
     response: {
       headers: new Headers(headers),
-      body: { getReader: () => reader },
+      body: { getReader: () => reader, cancel },
     } as unknown as Response,
     cancel,
     releaseLock,
   };
+}
+
+function operationSignal(): AbortSignal {
+  return new AbortController().signal;
 }
 
 function sfnt(signature: number[], byteLength = 12): Uint8Array {
@@ -97,38 +105,126 @@ function sfnt(signature: number[], byteLength = 12): Uint8Array {
   return bytes;
 }
 
+function aligned4(value: number): number {
+  return Math.ceil(value / 4) * 4;
+}
+
+type WoffEntryFixture = Readonly<{
+  tag: string;
+  data: Uint8Array;
+  compress?: boolean;
+  payload?: Uint8Array;
+  originalLength?: number;
+}>;
+
+type WoffFixtureOptions = Readonly<{
+  gapBeforeTables?: number;
+  metadata?: Uint8Array;
+  privateData?: Uint8Array;
+  trailing?: Uint8Array;
+}>;
+
+function woffContainer(
+  entries: readonly WoffEntryFixture[],
+  options: WoffFixtureOptions = {},
+): Uint8Array {
+  const directoryEnd = 44 + entries.length * 20;
+  let cursor = aligned4(directoryEnd) + (options.gapBeforeTables ?? 0);
+  const tables = entries.map((entry) => {
+    const payload =
+      entry.payload ??
+      (entry.compress === true
+        ? deflateSync(entry.data)
+        : entry.data);
+    const table = {
+      ...entry,
+      offset: cursor,
+      originalLength: entry.originalLength ?? entry.data.byteLength,
+      payload,
+    };
+    cursor = aligned4(cursor + payload.byteLength);
+    return table;
+  });
+
+  const metadataPayload =
+    options.metadata === undefined
+      ? undefined
+      : deflateSync(options.metadata);
+  const metadataOffset =
+    metadataPayload === undefined ? 0 : cursor;
+  if (metadataPayload !== undefined) {
+    cursor += metadataPayload.byteLength;
+  }
+
+  const privateOffset =
+    options.privateData === undefined ? 0 : aligned4(cursor);
+  if (options.privateData !== undefined) {
+    cursor = privateOffset + options.privateData.byteLength;
+  }
+  if (options.trailing !== undefined) {
+    cursor += options.trailing.byteLength;
+  }
+
+  const bytes = new Uint8Array(cursor);
+  bytes.set(new TextEncoder().encode("wOFF"));
+  const header = new DataView(bytes.buffer);
+  header.setUint32(4, 0x00010000);
+  header.setUint32(8, bytes.byteLength);
+  header.setUint16(12, entries.length);
+  header.setUint32(
+    16,
+    12 +
+      entries.length * 16 +
+      tables.reduce(
+        (total, table) => total + aligned4(table.originalLength),
+        0,
+      ),
+  );
+  header.setUint32(24, metadataOffset);
+  header.setUint32(28, metadataPayload?.byteLength ?? 0);
+  header.setUint32(32, options.metadata?.byteLength ?? 0);
+  header.setUint32(36, privateOffset);
+  header.setUint32(40, options.privateData?.byteLength ?? 0);
+
+  for (const [index, table] of tables.entries()) {
+    const record = 44 + index * 20;
+    bytes.set(new TextEncoder().encode(table.tag), record);
+    header.setUint32(record + 4, table.offset);
+    header.setUint32(record + 8, table.payload.byteLength);
+    header.setUint32(record + 12, table.originalLength);
+    bytes.set(table.payload, table.offset);
+  }
+  if (metadataPayload !== undefined) {
+    bytes.set(metadataPayload, metadataOffset);
+  }
+  if (options.privateData !== undefined) {
+    bytes.set(options.privateData, privateOffset);
+  }
+  if (options.trailing !== undefined) {
+    bytes.set(
+      options.trailing,
+      bytes.byteLength - options.trailing.byteLength,
+    );
+  }
+  return bytes;
+}
+
 function webFont(
   signature: string,
   headerBytes: number,
   byteLength = headerBytes,
 ): Uint8Array {
   if (signature === "wOF2") {
-    const structuralLength = Math.max(byteLength, 51);
-    const bytes = new Uint8Array(structuralLength);
-    bytes.set(new TextEncoder().encode(signature));
-    const header = new DataView(bytes.buffer);
-    header.setUint32(8, structuralLength);
-    header.setUint16(12, 1);
-    header.setUint32(16, 32);
-    header.setUint32(20, 1);
-    bytes[48] = 0;
-    bytes[49] = 1;
-    bytes[50] = 1;
-    return bytes;
+    return woff2Container([
+      { tagIndex: 0, transformVersion: 0 },
+    ]);
   }
-  const tableOffset = 64;
-  const structuralLength = Math.max(byteLength, tableOffset + 1);
-  const bytes = new Uint8Array(structuralLength);
-  bytes.set(new TextEncoder().encode(signature));
-  const header = new DataView(bytes.buffer);
-  header.setUint32(8, structuralLength);
-  header.setUint16(12, 1);
-  header.setUint32(16, 32);
-  bytes.set(new TextEncoder().encode("test"), 44);
-  header.setUint32(48, tableOffset);
-  header.setUint32(52, 1);
-  header.setUint32(56, 1);
-  return bytes;
+  return woffContainer([
+    {
+      tag: "test",
+      data: new Uint8Array([1]),
+    },
+  ]);
 }
 
 type Woff2EntryFixture = Readonly<{
@@ -137,10 +233,31 @@ type Woff2EntryFixture = Readonly<{
   transformVersion: number;
   originalLength?: number;
   transformedLength?: number;
+  data?: Uint8Array;
 }>;
 
-function woff2Container(entries: readonly Woff2EntryFixture[]): Uint8Array {
+type Woff2FixtureOptions = Readonly<{
+  flavor?: number;
+  fontData?: Uint8Array;
+  totalSfntSize?: number;
+}>;
+
+function uintBase128(value: number): number[] {
+  const encoded = [value & 0x7f];
+  let remaining = Math.floor(value / 128);
+  while (remaining > 0) {
+    encoded.unshift((remaining & 0x7f) | 0x80);
+    remaining = Math.floor(remaining / 128);
+  }
+  return encoded;
+}
+
+function woff2Container(
+  entries: readonly Woff2EntryFixture[],
+  options: Woff2FixtureOptions = {},
+): Uint8Array {
   const directory: number[] = [];
+  const tableData: number[] = [];
   let totalSfntSize = 12 + entries.length * 16;
   for (const entry of entries) {
     const tagIndex = entry.tagIndex ?? 0x3f;
@@ -150,22 +267,46 @@ function woff2Container(entries: readonly Woff2EntryFixture[]): Uint8Array {
       directory.push(...new TextEncoder().encode(customTag));
     }
     const originalLength = entry.originalLength ?? 1;
-    directory.push(originalLength);
+    directory.push(...uintBase128(originalLength));
     totalSfntSize += Math.ceil(originalLength / 4) * 4;
     if (entry.transformedLength !== undefined) {
-      directory.push(entry.transformedLength);
+      directory.push(...uintBase128(entry.transformedLength));
+      const transformedData =
+        entry.data ??
+        (tagIndex === 3 && entry.transformVersion === 1
+          ? new Uint8Array([1])
+          : new Uint8Array(entry.transformedLength));
+      if (transformedData.byteLength !== entry.transformedLength) {
+        throw new Error("Transformed fixture data length mismatch");
+      }
+      tableData.push(...transformedData);
+    } else {
+      const originalData =
+        entry.data ?? new Uint8Array(originalLength);
+      if (originalData.byteLength !== originalLength) {
+        throw new Error("Original fixture data length mismatch");
+      }
+      tableData.push(...originalData);
     }
   }
 
-  const bytes = new Uint8Array(48 + directory.length + 1);
+  const decompressed = options.fontData ?? new Uint8Array(tableData);
+  const compressed = brotliCompressSync(decompressed);
+  const bytes = new Uint8Array(
+    48 + directory.length + compressed.byteLength,
+  );
   bytes.set(new TextEncoder().encode("wOF2"));
   const header = new DataView(bytes.buffer);
+  header.setUint32(4, options.flavor ?? 0x00010000);
   header.setUint32(8, bytes.byteLength);
   header.setUint16(12, entries.length);
-  header.setUint32(16, totalSfntSize);
-  header.setUint32(20, 1);
+  header.setUint32(
+    16,
+    options.totalSfntSize ?? totalSfntSize,
+  );
+  header.setUint32(20, compressed.byteLength);
   bytes.set(directory, 48);
-  bytes[bytes.byteLength - 1] = 1;
+  bytes.set(compressed, 48 + directory.length);
   return bytes;
 }
 
@@ -407,13 +548,32 @@ describe("Fontshare download URL policy", () => {
 });
 
 describe("readLimitedBody", () => {
+  it("requires the operation AbortSignal in its public API", () => {
+    expectTypeOf(readLimitedBody)
+      .parameter(2)
+      .toEqualTypeOf<AbortSignal>();
+  });
+
+  it("cancels a body when the operation is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { response, cancel } = fakeResponse({}, []);
+
+    await expect(
+      readLimitedBody(response, 4, controller.signal),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("accepts a body and declared content length exactly at the boundary", async () => {
     const { response, cancel, releaseLock } = fakeResponse(
       { "content-length": "4" },
       [new Uint8Array([1, 2]), new Uint8Array([3, 4])],
     );
 
-    await expect(readLimitedBody(response, 4)).resolves.toEqual(
+    await expect(
+      readLimitedBody(response, 4, operationSignal()),
+    ).resolves.toEqual(
       new Uint8Array([1, 2, 3, 4]),
     );
     expect(cancel).not.toHaveBeenCalled();
@@ -427,9 +587,9 @@ describe("readLimitedBody", () => {
       body: { cancel },
     } as unknown as Response;
 
-    await expect(readLimitedBody(response, 4)).rejects.toEqual(
-      expectCode("DOWNLOAD_BLOCKED"),
-    );
+    await expect(
+      readLimitedBody(response, 4, operationSignal()),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(cancel).toHaveBeenCalledOnce();
   });
 
@@ -439,9 +599,9 @@ describe("readLimitedBody", () => {
       new Uint8Array(1),
     ]);
 
-    await expect(readLimitedBody(response, 4)).rejects.toEqual(
-      expectCode("DOWNLOAD_BLOCKED"),
-    );
+    await expect(
+      readLimitedBody(response, 4, operationSignal()),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(cancel).toHaveBeenCalledOnce();
     expect(releaseLock).toHaveBeenCalledOnce();
   });
@@ -455,9 +615,9 @@ describe("readLimitedBody", () => {
         body: { cancel },
       } as unknown as Response;
 
-      await expect(readLimitedBody(response, 4)).rejects.toEqual(
-        expectCode("DOWNLOAD_BLOCKED"),
-      );
+      await expect(
+        readLimitedBody(response, 4, operationSignal()),
+      ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
       expect(cancel).toHaveBeenCalledOnce();
     },
   );
@@ -478,9 +638,11 @@ describe("readLimitedBody", () => {
       },
     } as unknown as Response;
 
-    const error = await readLimitedBody(response, 4).catch(
-      (caught: unknown) => caught,
-    );
+    const error = await readLimitedBody(
+      response,
+      4,
+      operationSignal(),
+    ).catch((caught: unknown) => caught);
 
     expect(error).toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(JSON.stringify((error as FontshareError).toJSON())).not.toContain(
@@ -502,9 +664,11 @@ describe("readLimitedBody", () => {
       },
     } as unknown as Response;
 
-    const error = await readLimitedBody(response, 4).catch(
-      (caught: unknown) => caught,
-    );
+    const error = await readLimitedBody(
+      response,
+      4,
+      operationSignal(),
+    ).catch((caught: unknown) => caught);
 
     expect(error).toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(JSON.stringify((error as FontshareError).toJSON())).not.toContain(
@@ -530,9 +694,9 @@ describe("readLimitedBody", () => {
       },
     } as unknown as Response;
 
-    await expect(readLimitedBody(response, 4)).rejects.toEqual(
-      expectCode("DOWNLOAD_BLOCKED"),
-    );
+    await expect(
+      readLimitedBody(response, 4, operationSignal()),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(cancel).toHaveBeenCalledOnce();
     expect(releaseLock).toHaveBeenCalledOnce();
   }, 250);
@@ -554,9 +718,11 @@ describe("readLimitedBody", () => {
       },
     } as unknown as Response;
 
-    const error = await readLimitedBody(response, 4).catch(
-      (caught: unknown) => caught,
-    );
+    const error = await readLimitedBody(
+      response,
+      4,
+      operationSignal(),
+    ).catch((caught: unknown) => caught);
     expect(error).toEqual(expectCode("DOWNLOAD_BLOCKED"));
     expect(JSON.stringify((error as FontshareError).toJSON())).not.toContain(
       "private release failure",
@@ -626,6 +792,156 @@ describe("font binary validation", () => {
     );
   });
 
+  it("accepts valid compressed and uncompressed WOFF tables", () => {
+    const bytes = woffContainer([
+      {
+        tag: "cmap",
+        data: new Uint8Array([1, 2, 3]),
+      },
+      {
+        tag: "name",
+        data: new Uint8Array(64),
+        compress: true,
+      },
+    ]);
+
+    expect(detectFontFormat(bytes)).toBe("woff");
+  });
+
+  it.each([
+    [
+      "woff",
+      woffContainer([
+        {
+          tag: "test",
+          data: new Uint8Array(64),
+          compress: true,
+        },
+      ]),
+    ],
+    [
+      "woff2",
+      woff2Container([
+        {
+          tagIndex: 0,
+          transformVersion: 0,
+          originalLength: 64,
+        },
+      ]),
+    ],
+  ] as const)(
+    "treats the configured byte boundary as a %s container limit",
+    (format, bytes) => {
+      expect(detectFontFormat(bytes, bytes.byteLength)).toBe(format);
+    },
+  );
+
+  it("accepts a WOFF with contiguous metadata and private blocks", () => {
+    const bytes = woffContainer(
+      [
+        {
+          tag: "test",
+          data: new Uint8Array([1]),
+        },
+      ],
+      {
+        metadata: new TextEncoder().encode("<metadata/>"),
+        privateData: new Uint8Array([4, 5, 6]),
+      },
+    );
+
+    expect(detectFontFormat(bytes)).toBe("woff");
+  });
+
+  it("rejects arbitrary trailing bytes in a WOFF container", () => {
+    const bytes = woffContainer(
+      [
+        {
+          tag: "test",
+          data: new Uint8Array([1]),
+        },
+      ],
+      { trailing: new Uint8Array([0]) },
+    );
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects nonzero WOFF table padding", () => {
+    const bytes = webFont("wOFF", 44);
+    const header = new DataView(bytes.buffer);
+    const tableOffset = header.getUint32(48);
+    bytes[tableOffset + 1] = 1;
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects gaps before WOFF font table data", () => {
+    const bytes = woffContainer(
+      [
+        {
+          tag: "test",
+          data: new Uint8Array([1]),
+        },
+      ],
+      { gapBeforeTables: 4 },
+    );
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects an unsorted WOFF table directory", () => {
+    const bytes = woffContainer([
+      {
+        tag: "name",
+        data: new Uint8Array([1]),
+      },
+      {
+        tag: "cmap",
+        data: new Uint8Array([2]),
+      },
+    ]);
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects invalid zlib data in a compressed WOFF table", () => {
+    const bytes = woffContainer([
+      {
+        tag: "test",
+        data: new Uint8Array(64),
+        payload: new Uint8Array([1, 2, 3, 4]),
+      },
+    ]);
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects a compressed WOFF table with the wrong origLength", () => {
+    const bytes = woffContainer([
+      {
+        tag: "test",
+        data: new Uint8Array(64),
+        compress: true,
+        originalLength: 65,
+      },
+    ]);
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
   it.each([0, 0xffffffff])(
     "rejects an invalid WOFF2 compressed payload size %i",
     (compressedSize) => {
@@ -645,6 +961,193 @@ describe("font binary validation", () => {
     expect(() => detectFontFormat(bytes)).toThrow(
       expectCode("UNSUPPORTED_FONT_FORMAT"),
     );
+  });
+
+  it.each([
+    [
+      "missing loca",
+      [
+        {
+          tagIndex: 10,
+          transformVersion: 0,
+          transformedLength: 1,
+        },
+      ],
+    ],
+    [
+      "missing glyf",
+      [
+        {
+          tagIndex: 11,
+          transformVersion: 0,
+          transformedLength: 0,
+        },
+      ],
+    ],
+    [
+      "loca before glyf",
+      [
+        { tagIndex: 11, transformVersion: 3 },
+        { tagIndex: 10, transformVersion: 3 },
+      ],
+    ],
+    [
+      "transformed glyf with null loca",
+      [
+        {
+          tagIndex: 10,
+          transformVersion: 0,
+          transformedLength: 1,
+        },
+        { tagIndex: 11, transformVersion: 3 },
+      ],
+    ],
+    [
+      "null glyf with transformed loca",
+      [
+        { tagIndex: 10, transformVersion: 3 },
+        {
+          tagIndex: 11,
+          transformVersion: 0,
+          transformedLength: 0,
+        },
+      ],
+    ],
+  ] as const)("rejects a WOFF2 glyf/loca pair with %s", (_name, entries) => {
+    expect(() => detectFontFormat(woff2Container(entries))).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it.each([
+    [
+      "glyf and loca",
+      [
+        { tagIndex: 2, transformVersion: 0 },
+        { tagIndex: 4, transformVersion: 0 },
+        {
+          tagIndex: 3,
+          transformVersion: 1,
+          transformedLength: 1,
+        },
+      ],
+    ],
+    [
+      "hhea",
+      [
+        { tagIndex: 10, transformVersion: 3 },
+        { tagIndex: 11, transformVersion: 3 },
+        { tagIndex: 4, transformVersion: 0 },
+        {
+          tagIndex: 3,
+          transformVersion: 1,
+          transformedLength: 1,
+        },
+      ],
+    ],
+    [
+      "maxp",
+      [
+        { tagIndex: 10, transformVersion: 3 },
+        { tagIndex: 11, transformVersion: 3 },
+        { tagIndex: 2, transformVersion: 0 },
+        {
+          tagIndex: 3,
+          transformVersion: 1,
+          transformedLength: 1,
+        },
+      ],
+    ],
+  ] as const)(
+    "rejects transformed WOFF2 hmtx without %s prerequisites",
+    (_name, entries) => {
+      expect(() => detectFontFormat(woff2Container(entries))).toThrow(
+        expectCode("UNSUPPORTED_FONT_FORMAT"),
+      );
+    },
+  );
+
+  it.each([0, 4])(
+    "rejects transformed WOFF2 hmtx flags 0x%s",
+    (flags) => {
+      const bytes = woff2Container([
+        { tagIndex: 10, transformVersion: 3 },
+        { tagIndex: 11, transformVersion: 3 },
+        { tagIndex: 2, transformVersion: 0 },
+        { tagIndex: 4, transformVersion: 0 },
+        {
+          tagIndex: 3,
+          transformVersion: 1,
+          transformedLength: 1,
+          data: new Uint8Array([flags]),
+        },
+      ]);
+      expect(() => detectFontFormat(bytes)).toThrow(
+        expectCode("UNSUPPORTED_FONT_FORMAT"),
+      );
+    },
+  );
+
+  it("rejects invalid Brotli in the WOFF2 font-data block", () => {
+    const bytes = woff2Container([
+      { tagIndex: 0, transformVersion: 0 },
+    ]);
+    const header = new DataView(bytes.buffer);
+    const compressedSize = header.getUint32(20);
+    bytes.fill(0xff, bytes.byteLength - compressedSize);
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects a WOFF2 font-data block with the wrong decompressed length", () => {
+    const bytes = woff2Container(
+      [{ tagIndex: 0, transformVersion: 0 }],
+      { fontData: new Uint8Array([1, 2]) },
+    );
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects unsupported WOFF2 font collections", () => {
+    const bytes = woff2Container(
+      [{ tagIndex: 0, transformVersion: 0 }],
+      { flavor: 0x74746366 },
+    );
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("treats bounded WOFF2 totalSfntSize as reference data", () => {
+    const bytes = woff2Container(
+      [{ tagIndex: 0, transformVersion: 0 }],
+      { totalSfntSize: 36 },
+    );
+
+    expect(detectFontFormat(bytes)).toBe("woff2");
+  });
+
+  it("accepts an individually encoded WOFF2 pair with an intervening table", () => {
+    const bytes = woff2Container([
+      {
+        tagIndex: 10,
+        transformVersion: 0,
+        transformedLength: 1,
+      },
+      { tagIndex: 0, transformVersion: 0 },
+      {
+        tagIndex: 11,
+        transformVersion: 0,
+        transformedLength: 0,
+      },
+    ]);
+
+    expect(detectFontFormat(bytes)).toBe("woff2");
   });
 
   it.each([
@@ -698,6 +1201,8 @@ describe("font binary validation", () => {
       [
         { tagIndex: 10, transformVersion: 3 },
         { tagIndex: 11, transformVersion: 3 },
+        { tagIndex: 2, transformVersion: 0 },
+        { tagIndex: 4, transformVersion: 0 },
         {
           tagIndex: 3,
           transformVersion: 1,

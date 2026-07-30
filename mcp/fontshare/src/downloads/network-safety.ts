@@ -106,12 +106,24 @@ function cancelBody(response: Response): void {
   }
 }
 
+/**
+ * Reads one download operation. Callers must pass the same AbortSignal used
+ * for the operation's fetch so cancellation remains end-to-end.
+ */
 export async function readLimitedBody(
   response: Response,
   maxBytes: number,
+  signal: AbortSignal,
 ): Promise<Uint8Array> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new RangeError("Body byte limit must be a non-negative safe integer");
+  }
+  if (signal.aborted) {
+    cancelBody(response);
+    throw blocked("The download operation was aborted.", {
+      maxBytes,
+      receivedBytes: 0,
+    });
   }
 
   const declared = response.headers.get("content-length");
@@ -156,9 +168,24 @@ export async function readLimitedBody(
   const chunks: Uint8Array[] = [];
   let receivedBytes = 0;
   let completed = false;
+  let abortListener: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abortListener = () => {
+      reject(
+        blocked("The download operation was aborted.", {
+          maxBytes,
+          receivedBytes,
+        }),
+      );
+    };
+    signal.addEventListener("abort", abortListener, { once: true });
+    if (signal.aborted) {
+      abortListener();
+    }
+  });
   try {
     while (true) {
-      const chunk = await reader.read();
+      const chunk = await Promise.race([reader.read(), aborted]);
       if (chunk.done) {
         completed = true;
         break;
@@ -181,6 +208,9 @@ export async function readLimitedBody(
       receivedBytes,
     });
   } finally {
+    if (abortListener !== undefined) {
+      signal.removeEventListener("abort", abortListener);
+    }
     if (!completed) {
       ignoreSettlement(() => reader.cancel());
     }
