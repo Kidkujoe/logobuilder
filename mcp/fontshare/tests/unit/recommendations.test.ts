@@ -137,6 +137,25 @@ describe("scoreCandidate", () => {
     },
   );
 
+  it.each(["Mono", "Monospace"])(
+    "recognizes exact %s taxonomy consistently for traits, UI, and legibility",
+    (classification) => {
+      const result = scoreCandidate(
+        family({
+          id: classification.toLowerCase(),
+          name: classification,
+          classification,
+          weights: [400, 700],
+        }),
+        { traits: ["technical"], useCases: ["ui"] },
+      )!;
+
+      expect(result.scores.traitFit).toBe(100);
+      expect(result.scores.useCaseFit).toBe(90);
+      expect(result.scores.legibility).toBe(80);
+    },
+  );
+
   it("keeps a strong ITF FFL candidate eligible but warns against redistribution", () => {
     const candidate = family({
       id: "satoshi",
@@ -481,6 +500,19 @@ describe("recommendPairings", () => {
     const [pair] = recommendPairings([sansSerif, serif]);
 
     expect(pair!.contrastRationale).toMatch(/sans versus serif/i);
+  });
+
+  it("uses the standard Monospace token in pairing category contrast", () => {
+    const monospace = family({
+      id: "standard-monospace",
+      name: "Standard Monospace",
+      classification: "Monospace",
+    });
+    const [pair] = recommendPairings([monospace, serif]);
+
+    expect(pair!.contrastRationale).toMatch(
+      /monospace versus serif|serif versus monospace/i,
+    );
   });
 
   it("measures identical weight ranges without claiming weight contrast", () => {

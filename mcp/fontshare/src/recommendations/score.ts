@@ -163,6 +163,11 @@ function containsTokenSequence(
   );
 }
 
+function isMonospaceClassification(family: FontSummary): boolean {
+  const tokens = taxonomyTokens(family);
+  return tokens.includes("mono") || tokens.includes("monospace");
+}
+
 function hasSignal(family: FontSummary, signal: string): boolean {
   const tokens = taxonomyTokens(family);
   const isSans =
@@ -174,6 +179,9 @@ function hasSignal(family: FontSummary, signal: string): boolean {
   }
   if (signal === "serif") {
     return tokens.includes("serif") && !isSans;
+  }
+  if (signal === "mono" || signal === "monospace") {
+    return isMonospaceClassification(family);
   }
   const requestedTokens = normalize(signal).match(/[\p{L}\p{N}]+/gu) ?? [];
   return containsTokenSequence(tokens, requestedTokens);
@@ -262,7 +270,7 @@ function useCaseScoreFor(
   const isSerif = hasSignal(family, "serif");
   const isDisplay =
     hasSignal(family, "display") || hasSignal(family, "decorative");
-  const isMono = hasSignal(family, "mono");
+  const isMono = isMonospaceClassification(family);
   const weightCount = new Set(family.weights ?? []).size;
   const rangeBonus = Math.min(15, Math.max(0, weightCount - 1) * 5);
 
@@ -307,7 +315,7 @@ function legibilityAndRangeScore(family: FontSummary): number {
     base = 85;
   } else if (hasSignal(family, "serif")) {
     base = 80;
-  } else if (hasSignal(family, "mono")) {
+  } else if (isMonospaceClassification(family)) {
     base = 75;
   }
 
@@ -521,7 +529,7 @@ export function rankCandidates(
 }
 
 function category(family: FontSummary): string {
-  if (hasSignal(family, "mono")) return "monospace";
+  if (isMonospaceClassification(family)) return "monospace";
   if (hasSignal(family, "sans")) return "sans";
   if (hasSignal(family, "serif")) return "serif";
   if (hasSignal(family, "display") || hasSignal(family, "decorative")) {
