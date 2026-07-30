@@ -32,6 +32,7 @@ import {
   type LicenseClass,
 } from "../schemas.js";
 import { verifyLicenseEvidence } from "../licensing/classify.js";
+import { isCanonicalSilOfl11Document } from "../licensing/ofl-1.1.js";
 import {
   DEFAULT_ARCHIVE_LIMITS,
   validateArchiveManifest,
@@ -172,24 +173,7 @@ export type FontPackagingPolicy = Readonly<{
 }>;
 
 function isSubstantiveOflNotice(text: string): boolean {
-  const normalized = text
-    .normalize("NFKC")
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-  const authoritativeClauses = [
-    "sil open font license version 1.1 - 26 february 2007",
-    "\"font software\" refers to the set of files released by the copyright holder(s) under this license and clearly marked as such",
-    "1) neither the font software nor any of its individual components, in original or modified versions, may be sold by itself",
-    "2) original or modified versions of the font software may be bundled, redistributed and/or sold with any software, provided that each copy contains the above copyright notice and this license",
-    "3) no modified version of the font software may use the reserved font name(s) unless explicit written permission is granted by the corresponding copyright holder",
-    "4) the name(s) of the copyright holder(s) or the author(s) of the font software shall not be used to promote, endorse or advertise any modified version",
-    "5) the font software, modified or unmodified, in part or in whole, must be distributed entirely under this license, and must not be distributed under any other license",
-    "the font software is provided \"as is\", without warranty of any kind, express or implied",
-  ];
-  return (
-    normalized.length >= 3_000 &&
-    authoritativeClauses.every((clause) => normalized.includes(clause))
-  );
+  return isCanonicalSilOfl11Document(text);
 }
 
 type ExtractedFile = Readonly<{
@@ -1388,6 +1372,17 @@ async function captureOwnedStageDestination(
   }
 }
 
+async function stageIdentityRemainsOwned(stage: Stage): Promise<boolean> {
+  try {
+    return sameIdentity(stage.identity, await lstat(stage.path));
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw blocked(
+      "A staged file could not be inspected during ownership reconciliation.",
+    );
+  }
+}
+
 async function finalCommitSweep(
   files: readonly CommitFile[],
   signal: AbortSignal,
@@ -1831,8 +1826,18 @@ export async function downloadFont(
         owned !== undefined && sameInode(stage.identity, owned.identity)
           ? owned
           : undefined;
+      const copiedOwnership =
+        owned !== undefined &&
+        linkedOwnership === undefined &&
+        (await stageIdentityRemainsOwned(stage))
+          ? owned
+          : undefined;
       if (outcome === "placed") {
-        if (linkedOwnership !== undefined) placed.push(linkedOwnership);
+        const operationOwnership =
+          linkedOwnership ?? copiedOwnership;
+        if (operationOwnership !== undefined) {
+          placed.push(operationOwnership);
+        }
       } else if (owned !== undefined) {
         placed.push(owned);
       }
