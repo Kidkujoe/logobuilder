@@ -386,6 +386,8 @@ function normalizedLanguages(font: UpstreamFont): string[] | undefined {
 
 function normalizedStyles(font: UpstreamFont): FontStyle[] {
   const axes = variableAxes(font);
+  const downloadUrl =
+    `https://api.fontshare.com/v2/fonts/download/${font.slug.toLowerCase()}`;
   return font.styles.map((style) => {
     const weight = style.weight.weight;
     return {
@@ -395,6 +397,7 @@ function normalizedStyles(font: UpstreamFont): FontStyle[] {
       slant: style.is_italic ? ("italic" as const) : ("normal" as const),
       variable: style.is_variable,
       ...(style.is_variable && axes !== undefined ? { axes } : {}),
+      downloadUrl,
     };
   });
 }
@@ -407,7 +410,7 @@ function normalizeSummary(
   const languages = normalizedLanguages(font);
   const weights = normalizedWeights(font);
   return FontSummarySchema.parse({
-    id: font.id,
+    id: font.slug.toLowerCase(),
     name: font.name,
     familyUrl: familyUrl(font.slug),
     classification: font.category,
@@ -432,7 +435,7 @@ function normalizeFamily(
   const weights = normalizedWeights(font);
   const features = font.features.map((feature) => feature.tag);
   return FontFamilySchema.parse({
-    id: font.id,
+    id: font.slug.toLowerCase(),
     name: font.name,
     styles: normalizedStyles(font),
     familyUrl: familyUrl(font.slug),

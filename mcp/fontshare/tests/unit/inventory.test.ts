@@ -242,6 +242,31 @@ describe("listDownloadedFonts", () => {
     ]);
   });
 
+  it("excludes self-asserted license metadata from an unapproved source", async () => {
+    const projectRoot = await projectDirectory();
+    const directory = await familyDirectory(projectRoot, "unverified");
+    const bytes = new TextEncoder().encode("font");
+    const file = downloadedFile("Unverified-Regular.ttf", bytes);
+    const unverifiedProvenance = provenance("unverified", [file]);
+    unverifiedProvenance.license.sourceUrl =
+      "https://catalog.example.test/license";
+    await writeFile(path.join(directory, file.relativePath), bytes);
+    await writeMetadata(directory, unverifiedProvenance, {
+      ...license("unverified"),
+      sourceUrl: "https://catalog.example.test/license",
+    });
+
+    const result = await listDownloadedFonts(
+      { projectRoot },
+      { clock: () => new Date("2026-07-30T10:00:00.000Z") },
+    );
+
+    expect(result.inventory.families).toEqual([]);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/unverified.*malformed/i),
+    ]);
+  });
+
   it("does not follow a symlinked family directory", async () => {
     const projectRoot = await projectDirectory();
     const outside = path.join(path.dirname(projectRoot), "outside-family");

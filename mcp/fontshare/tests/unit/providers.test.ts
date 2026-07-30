@@ -103,7 +103,7 @@ describe("FontshareApiProvider observed contracts", () => {
     expect(result).toMatchObject({ total: 1, sourceComplete: true });
     expect(result.families).toEqual([
       expect.objectContaining({
-        id: "20e9fcdc-1e41-4559-a43d-1ede0adc8896",
+        id: "satoshi",
         name: "Satoshi",
         familyUrl: "https://www.fontshare.com/fonts/satoshi",
         classification: "Sans",
@@ -287,7 +287,7 @@ describe("FontshareApiProvider observed contracts", () => {
       `${API_ORIGIN}/v2/fonts/20e9fcdc-1e41-4559-a43d-1ede0adc8896`,
     ]);
     expect(family).toMatchObject({
-      id: "20e9fcdc-1e41-4559-a43d-1ede0adc8896",
+      id: "satoshi",
       name: "Satoshi",
       familyUrl: "https://www.fontshare.com/fonts/satoshi",
       styles: [
@@ -311,7 +311,10 @@ describe("FontshareApiProvider observed contracts", () => {
       provider: "api",
       retrievedAt,
     });
-    expect(family.styles[0]).not.toHaveProperty("downloadUrl");
+    expect(family.styles[0]).toHaveProperty(
+      "downloadUrl",
+      "https://api.fontshare.com/v2/fonts/download/satoshi",
+    );
   });
 
   it("normalizes the observed mixed-case upstream slug to the canonical public route", async () => {

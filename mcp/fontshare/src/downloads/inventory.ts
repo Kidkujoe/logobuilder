@@ -16,6 +16,7 @@ import {
   type LocalFontInventoryEntry,
   type LocalInventoryFile,
 } from "../schemas.js";
+import { verifyLicenseEvidence } from "../licensing/classify.js";
 import {
   LicenseMetadataSchema,
   type LicenseMetadata,
@@ -160,6 +161,17 @@ async function inspectMetadata(
   const license = LicenseMetadataSchema.parse(
     await readMetadataFile(path.join(directory, "license.json")),
   );
+  verifyLicenseEvidence(provenance.license);
+  verifyLicenseEvidence({
+    class: license.class,
+    sourceUrl: license.sourceUrl,
+    ambiguous: false,
+    redistributable: license.redistributable,
+    ...(license.evidenceText === undefined
+      ? {}
+      : { evidenceText: license.evidenceText }),
+    retrievedAt: license.retrievedAt,
+  });
   if (
     license.familyId !== provenance.familyId ||
     license.class !== provenance.license.class ||

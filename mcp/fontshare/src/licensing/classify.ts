@@ -1,4 +1,8 @@
-import type { LicenseEvidence } from "../schemas.js";
+import { FontshareError } from "../errors.js";
+import {
+  LicenseEvidenceSchema,
+  type LicenseEvidence,
+} from "../schemas.js";
 
 type EvidenceSignal = "OFL" | "ITF_FFL" | "UNKNOWN" | "ABSENT";
 type LicenseDecision = LicenseEvidence["class"];
@@ -20,6 +24,11 @@ const ITF_FFL_URLS = new Set([
   "https://fontshare.com/licenses/itf-ffl/",
   "https://www.fontshare.com/licenses/itf-ffl",
   "https://www.fontshare.com/licenses/itf-ffl/",
+]);
+
+const APPROVED_LICENSE_URLS = new Map<string, Exclude<LicenseDecision, "AMBIGUOUS">>([
+  ...[...OFL_URLS].map((url) => [url, "OFL"] as const),
+  ...[...ITF_FFL_URLS].map((url) => [url, "ITF_FFL"] as const),
 ]);
 
 const AMBIGUOUS: LicenseDecision = "AMBIGUOUS";
@@ -114,4 +123,56 @@ export function classifyLicense(
     redistributable: decision === "OFL",
     ...(evidenceText === undefined ? {} : { evidenceText }),
   };
+}
+
+/**
+ * Treats caller-supplied license fields only as assertions and independently
+ * derives the effective class from canonical, approved evidence.
+ */
+export function verifyLicenseEvidence(input: unknown): LicenseEvidence {
+  const parsed = LicenseEvidenceSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new FontshareError(
+      "LICENSE_AMBIGUOUS",
+      "License evidence was malformed or internally inconsistent.",
+    );
+  }
+
+  let derived: LicenseEvidence;
+  try {
+    derived = classifyLicense(
+      parsed.data.evidenceText,
+      parsed.data.sourceUrl,
+    );
+  } catch {
+    throw new FontshareError(
+      "LICENSE_AMBIGUOUS",
+      "License evidence did not use an approved canonical source.",
+    );
+  }
+
+  const approvedClass = APPROVED_LICENSE_URLS.get(derived.sourceUrl);
+  if (
+    approvedClass === undefined ||
+    parsed.data.sourceUrl !== derived.sourceUrl ||
+    derived.class === "AMBIGUOUS" ||
+    derived.class !== approvedClass ||
+    parsed.data.class !== derived.class ||
+    parsed.data.ambiguous ||
+    (parsed.data.redistributable !== undefined &&
+      parsed.data.redistributable !== derived.redistributable)
+  ) {
+    throw new FontshareError(
+      "LICENSE_AMBIGUOUS",
+      "License assertions conflicted with verified official evidence.",
+      { licenseClass: parsed.data.class },
+    );
+  }
+
+  return LicenseEvidenceSchema.parse({
+    ...derived,
+    ...(parsed.data.retrievedAt === undefined
+      ? {}
+      : { retrievedAt: parsed.data.retrievedAt }),
+  });
 }

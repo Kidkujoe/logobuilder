@@ -21,6 +21,7 @@ import { FontshareError } from "../errors.js";
 import {
   DownloadProvenanceSchema,
   DownloadFontResultSchema,
+  FontFamilySchema,
   LicenseClassSchema,
   LicenseEvidenceSchema,
   RetrievedAtSchema,
@@ -30,6 +31,7 @@ import {
   type FontStyle,
   type LicenseClass,
 } from "../schemas.js";
+import { verifyLicenseEvidence } from "../licensing/classify.js";
 import {
   DEFAULT_ARCHIVE_LIMITS,
   validateArchiveManifest,
@@ -139,11 +141,44 @@ export type FontSemanticSummary = Readonly<{
   characterCount: number;
 }>;
 
+type DecodedFontSemantics = FontSemanticSummary &
+  Readonly<{
+    fullName: string;
+    format: FontFormat;
+    weight?: number;
+    width?: number;
+    slant?: "normal" | "italic" | "oblique";
+    italicAngle?: number;
+    axes: Readonly<
+      Record<
+        string,
+        Readonly<{
+          name: string;
+          min: number;
+          default: number;
+          max: number;
+        }>
+      >
+    >;
+    features: readonly string[];
+  }>;
+
 export type FontPackagingPolicy = Readonly<{
   includeBinaries: boolean;
   requiredNotices: string[];
   reason: string;
 }>;
+
+function isSubstantiveOflNotice(text: string): boolean {
+  return (
+    text.length >= 500 &&
+    /\bsil open font license\s+version\s+1[.]1\b/i.test(text) &&
+    /\bpermission\s*&\s*conditions\b/i.test(text) &&
+    /\bpermission is hereby granted, free of charge\b/i.test(text) &&
+    /\bfont software\b/i.test(text) &&
+    /\btermination\b/i.test(text)
+  );
+}
 
 type ExtractedFile = Readonly<{
   archiveName: string;
@@ -170,6 +205,12 @@ type PlacedFile = Readonly<{
   hash: string;
   identity: Stats;
 }>;
+
+type CommitFile = PlacedFile &
+  Readonly<{
+    bytes: number;
+    maxBytes: number;
+  }>;
 
 function blocked(
   message: string,
@@ -237,23 +278,19 @@ function comparisonToken(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-function styleMatchesFile(style: FontStyle, archiveName: string): boolean {
+function styleMatchesFile(
+  style: FontStyle,
+  archiveName: string,
+  familyName: string,
+): boolean {
   const basename = path.posix.basename(
     archiveName,
     path.posix.extname(archiveName),
   );
   const candidate = comparisonToken(basename);
-  const familyPrefix = comparisonToken(style.id).replace(
-    comparisonToken(style.name),
-    "",
-  );
-  const styleId = comparisonToken(style.id);
-  const styleName = comparisonToken(style.name);
   return (
-    candidate.includes(styleId) ||
-    (styleName !== "" &&
-      candidate.includes(styleName) &&
-      (familyPrefix === "" || candidate.includes(familyPrefix)))
+    candidate ===
+    `${comparisonToken(familyName)}${expectedSemanticStyle(style)}`
   );
 }
 
@@ -278,10 +315,10 @@ function expectedSemanticStyle(style: FontStyle): string {
  * Performs bounded container validation and then forces fontkit's lazy
  * semantic decoding of names, cmap data, a glyph, and its outline.
  */
-export function validateFontSemantics(
+function decodeFontSemantics(
   bytes: Uint8Array,
-): FontSemanticSummary {
-  detectFontFormat(bytes);
+): DecodedFontSemantics {
+  const format = detectFontFormat(bytes);
   try {
     const font = fontkit.create(Buffer.from(bytes));
     if (!("familyName" in font)) {
@@ -290,6 +327,7 @@ export function validateFontSemantics(
     const familyName = font.familyName;
     const subfamilyName = font.subfamilyName;
     const postscriptName = font.postscriptName;
+    const fullName = font.fullName;
     const glyphCount = font.numGlyphs;
     const characterSet = font.characterSet;
     if (
@@ -299,6 +337,8 @@ export function validateFontSemantics(
       subfamilyName.trim() === "" ||
       typeof postscriptName !== "string" ||
       postscriptName.trim() === "" ||
+      typeof fullName !== "string" ||
+      fullName.trim() === "" ||
       !Number.isSafeInteger(glyphCount) ||
       glyphCount < 1 ||
       !Array.isArray(characterSet) ||
@@ -310,12 +350,75 @@ export function validateFontSemantics(
     const glyph = font.getGlyph(glyphId);
     void glyph.advanceWidth;
     void glyph.path.toSVG();
+    const expectedDecoderType =
+      format === "woff"
+        ? "WOFF"
+        : format === "woff2"
+          ? "WOFF2"
+          : "TTF";
+    if (font.type !== expectedDecoderType) {
+      throw new Error("decoded container type disagreed with its signature");
+    }
+    const os2 =
+      typeof font["OS/2"] === "object" && font["OS/2"] !== null
+        ? font["OS/2"]
+        : undefined;
+    const selection = os2?.fsSelection;
+    const slant =
+      selection === undefined
+        ? undefined
+        : selection.italic && selection.oblique
+          ? undefined
+          : selection.oblique
+            ? "oblique"
+            : selection.italic
+              ? "italic"
+              : "normal";
+    const variationAxes = font.variationAxes;
+    const axes =
+      typeof variationAxes === "object" && variationAxes !== null
+        ? Object.fromEntries(
+            Object.entries(variationAxes).map(([tag, axis]) => {
+              if (
+                axis === undefined ||
+                typeof axis.name !== "string" ||
+                !Number.isFinite(axis.min) ||
+                !Number.isFinite(axis.default) ||
+                !Number.isFinite(axis.max)
+              ) {
+                throw new Error("a variable axis was incomplete");
+              }
+              return [tag, Object.freeze({ ...axis })];
+            }),
+          )
+        : {};
+    const features = font.availableFeatures;
+    if (
+      !Array.isArray(features) ||
+      !features.every((feature) => typeof feature === "string")
+    ) {
+      throw new Error("decoded feature data was invalid");
+    }
     return Object.freeze({
       familyName,
       subfamilyName,
       postscriptName,
+      fullName,
       glyphCount,
       characterCount: characterSet.length,
+      format,
+      ...(os2 === undefined
+        ? {}
+        : {
+            weight: os2.usWeightClass,
+            width: os2.usWidthClass,
+            ...(slant === undefined ? {} : { slant }),
+          }),
+      ...(Number.isFinite(font.italicAngle)
+        ? { italicAngle: font.italicAngle }
+        : {}),
+      axes: Object.freeze(axes),
+      features: Object.freeze([...features]),
     });
   } catch (error) {
     if (error instanceof FontshareError) {
@@ -328,11 +431,164 @@ export function validateFontSemantics(
   }
 }
 
+export function validateFontSemantics(
+  bytes: Uint8Array,
+): FontSemanticSummary {
+  const decoded = decodeFontSemantics(bytes);
+  return Object.freeze({
+    familyName: decoded.familyName,
+    subfamilyName: decoded.subfamilyName,
+    postscriptName: decoded.postscriptName,
+    glyphCount: decoded.glyphCount,
+    characterCount: decoded.characterCount,
+  });
+}
+
+function assertSelectedStyleSemantics(
+  semantics: DecodedFontSemantics,
+  style: FontStyle,
+  familyName: string,
+): void {
+  const expectedStyle = expectedSemanticStyle(style);
+  const familyToken = comparisonToken(familyName);
+  const expectedIdentity = `${familyToken}${expectedStyle}`;
+  const variableStyle =
+    style.variable === true && style.slant !== undefined
+      ? expectedStyle.replace(
+          new RegExp(`${style.slant}$`),
+          "",
+        )
+      : expectedStyle;
+  const variableFamilyIdentity = `${familyToken}${variableStyle}`;
+  const decodedFamily = comparisonToken(semantics.familyName);
+  const decodedSubfamily = comparisonToken(semantics.subfamilyName);
+  const identityNamesAgree =
+    style.variable === true
+      ? decodedFamily === variableFamilyIdentity &&
+        (style.slant === "normal" ||
+          style.slant === undefined ||
+          decodedSubfamily.includes(style.slant))
+      : (decodedFamily === familyToken &&
+          decodedSubfamily === expectedStyle) ||
+        (decodedFamily === expectedIdentity &&
+          ["regular", "italic", "oblique"].includes(decodedSubfamily));
+  const fullAndPostscriptAgree =
+    style.variable === true
+      ? [
+          variableFamilyIdentity,
+          `${variableFamilyIdentity}${decodedSubfamily}`,
+        ].includes(
+          comparisonToken(semantics.fullName),
+        ) &&
+        [
+          variableFamilyIdentity,
+          `${variableFamilyIdentity}${decodedSubfamily}`,
+        ].includes(
+          comparisonToken(semantics.postscriptName),
+        )
+      : comparisonToken(semantics.fullName) === expectedIdentity &&
+        comparisonToken(semantics.postscriptName) === expectedIdentity;
+  if (
+    !identityNamesAgree ||
+    !fullAndPostscriptAgree
+  ) {
+    throw blocked(
+      "A decoded font identity did not match the selected family and style.",
+      { styleId: style.id },
+    );
+  }
+  if (
+    (style.weight !== undefined &&
+      semantics.weight !== style.weight) ||
+    (style.width !== undefined && semantics.width !== style.width)
+  ) {
+    throw blocked(
+      "Decoded OS/2 metrics did not match the selected style.",
+      { styleId: style.id },
+    );
+  }
+  if (style.slant !== undefined) {
+    const angle = semantics.italicAngle;
+    const angleAgrees =
+      style.slant === "normal"
+        ? angle === 0
+        : typeof angle === "number" && angle !== 0;
+    const selectionAgrees =
+      semantics.slant === style.slant ||
+      (style.slant !== "normal" && semantics.slant === "normal");
+    if (!selectionAgrees || !angleAgrees) {
+      throw blocked(
+        "Decoded OS/2 slant flags did not match the selected style.",
+        { styleId: style.id },
+      );
+    }
+  }
+  if (
+    style.formats !== undefined &&
+    !style.formats.includes(semantics.format)
+  ) {
+    throw blocked(
+      "The decoded container format was not declared for the selected style.",
+      { styleId: style.id, format: semantics.format },
+    );
+  }
+  const decodedAxes = Object.entries(semantics.axes);
+  if (
+    style.variable !== undefined &&
+    style.variable !== (decodedAxes.length > 0)
+  ) {
+    throw blocked(
+      "Decoded variable-font state did not match the selected style.",
+      { styleId: style.id },
+    );
+  }
+  if (style.axes !== undefined) {
+    const axesAgree =
+      decodedAxes.length === style.axes.length &&
+      style.axes.every((axis) => {
+        const decoded = semantics.axes[axis.tag];
+        return (
+          decoded !== undefined &&
+          decoded.min === axis.min &&
+          decoded.default === axis.default &&
+          decoded.max === axis.max
+        );
+      });
+    if (!axesAgree) {
+      throw blocked(
+        "Decoded variable axes did not match the selected style.",
+        { styleId: style.id },
+      );
+    }
+  }
+  if (
+    style.features !== undefined &&
+    !style.features.every((feature) =>
+      semantics.features.includes(feature),
+    )
+  ) {
+    throw blocked(
+      "Decoded OpenType features did not match the selected style.",
+      { styleId: style.id },
+    );
+  }
+}
+
 export function fontPackagingPolicy(
   input: LicenseMetadata,
 ): FontPackagingPolicy {
   const metadata = LicenseMetadataSchema.parse(input);
-  if (metadata.class === "ITF_FFL") {
+  const verified = verifyLicenseEvidence({
+    class: metadata.class,
+    sourceUrl: metadata.sourceUrl,
+    ambiguous: false,
+    redistributable: metadata.redistributable,
+    ...(metadata.evidenceText === undefined
+      ? {}
+      : { evidenceText: metadata.evidenceText }),
+    retrievedAt: metadata.retrievedAt,
+  });
+  if (verified.class === "ITF_FFL") {
     return Object.freeze({
       includeBinaries: false,
       requiredNotices: [],
@@ -341,6 +597,11 @@ export function fontPackagingPolicy(
     });
   }
   const requiredNotices = metadata.notices
+    .filter(
+      (notice) =>
+        isNoticeName(notice.sourceName) &&
+        isSubstantiveOflNotice(notice.text),
+    )
     .map((notice) => notice.sourceName)
     .sort((left, right) => left.localeCompare(right, "en"));
   return Object.freeze({
@@ -351,6 +612,37 @@ export function fontPackagingPolicy(
         ? "OFL binaries may be bundled only with official notices."
         : "OFL binaries require an official notice before bundling.",
   });
+}
+
+function verifiedRequest(
+  request: DownloadFontRequest,
+): DownloadFontRequest {
+  const parsed = FontFamilySchema.safeParse(request.family);
+  if (!parsed.success) {
+    throw blocked("The font family payload failed runtime validation.");
+  }
+  const familyUrlMatch =
+    /^https:\/\/www[.]fontshare[.]com\/fonts\/([a-z0-9]+(?:-[a-z0-9]+)*)$/.exec(
+      parsed.data.familyUrl,
+    );
+  const slug = familyUrlMatch?.[1];
+  if (
+    slug === undefined ||
+    parsed.data.id !== slug
+  ) {
+    throw blocked(
+      "The family identifier and canonical Fontshare URL did not agree.",
+      { familyId: parsed.data.id },
+    );
+  }
+  const license = verifyLicenseEvidence(parsed.data.license);
+  return {
+    ...request,
+    family: {
+      ...parsed.data,
+      license,
+    },
+  };
 }
 
 function selectStyles(request: DownloadFontRequest): {
@@ -401,8 +693,19 @@ function selectStyles(request: DownloadFontRequest): {
     }
     return style;
   });
+  const slug =
+    /^https:\/\/www[.]fontshare[.]com\/fonts\/([a-z0-9]+(?:-[a-z0-9]+)*)$/.exec(
+      request.family.familyUrl,
+    )?.[1];
+  if (slug === undefined) {
+    throw new FontshareError(
+      "DOWNLOAD_NOT_OFFICIAL",
+      "No exact canonical family slug was verified.",
+      { familyId: request.family.id },
+    );
+  }
   const expectedUrl =
-    `https://api.fontshare.com/v2/fonts/download/${request.family.id}`;
+    `https://api.fontshare.com/v2/fonts/download/${slug}`;
   if (
     !styles.every((style) => style.downloadUrl === expectedUrl)
   ) {
@@ -692,15 +995,6 @@ function classifyExtractedFiles(
       extension === "woff2"
     ) {
       const format = detectFontFormat(file.bytes);
-      const semantics = validateFontSemantics(file.bytes);
-      if (
-        comparisonToken(semantics.familyName) !==
-        comparisonToken(familyName)
-      ) {
-        throw blocked(
-          "A decoded font did not belong to the requested family.",
-        );
-      }
       if (format !== extension) {
         throw blocked(
           "A font container did not match its archive extension.",
@@ -708,20 +1002,21 @@ function classifyExtractedFiles(
         );
       }
       const matches = styles.filter((style) =>
-        styleMatchesFile(style, file.archiveName),
+        styleMatchesFile(style, file.archiveName, familyName),
       );
       if (matches.length > 1) {
         throw blocked("A font file ambiguously matched multiple styles.");
       }
       if (matches.length === 1) {
         const style = matches[0]!;
-        const semanticStyle = comparisonToken(semantics.subfamilyName);
-        if (semanticStyle !== expectedSemanticStyle(style)) {
+        const semantics = decodeFontSemantics(file.bytes);
+        if (semantics.format !== format) {
           throw blocked(
-            "A decoded font did not match the requested style.",
-            { styleId: style.id },
+            "A decoded font format changed during validation.",
+            { styleId: style.id, format },
           );
         }
+        assertSelectedStyleSemantics(semantics, style, familyName);
         const outputName = path.posix.basename(file.archiveName);
         if (
           selected.some(
@@ -876,11 +1171,88 @@ async function rollbackPlaced(file: PlacedFile): Promise<void> {
   }
 }
 
+async function captureOwnedStageDestination(
+  stage: Stage,
+  identityBeforePlacement: Stats | undefined,
+): Promise<PlacedFile | undefined> {
+  try {
+    const identity = await lstat(stage.destinationPath);
+    return sameInode(stage.identity, identity) &&
+      (identityBeforePlacement === undefined ||
+        !sameInode(identityBeforePlacement, identity))
+      ? {
+          path: stage.destinationPath,
+          hash: stage.hash,
+          identity,
+        }
+      : undefined;
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw blocked(
+      "A placement destination could not be inspected for ownership.",
+    );
+  }
+}
+
+async function finalCommitSweep(
+  files: readonly CommitFile[],
+  signal: AbortSignal,
+): Promise<void> {
+  for (const file of files) {
+    if (signal.aborted) {
+      throw blocked("The download operation was aborted.");
+    }
+    let before: Stats;
+    try {
+      before = await lstat(file.path);
+    } catch {
+      throw blocked(
+        "A committed download file disappeared before completion.",
+      );
+    }
+    if (
+      !before.isFile() ||
+      before.isSymbolicLink() ||
+      before.size !== file.bytes ||
+      !sameIdentity(file.identity, before)
+    ) {
+      throw blocked(
+        "A committed download file changed before completion.",
+      );
+    }
+    if (
+      (await checkNoOverwrite(
+        file.path,
+        file.hash,
+        file.maxBytes,
+      )) !== "already-present"
+    ) {
+      throw blocked(
+        "A committed download file failed final verification.",
+      );
+    }
+    const after = await lstat(file.path);
+    if (
+      !sameIdentity(before, after) ||
+      !sameIdentity(file.identity, after)
+    ) {
+      throw blocked(
+        "A committed download file changed during final verification.",
+      );
+    }
+    if (signal.aborted) {
+      throw blocked("The download operation was aborted.");
+    }
+  }
+}
+
 function metadataBytes(value: unknown): Uint8Array {
   return new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-async function readExistingJson(filePath: string): Promise<unknown> {
+async function readExistingJson(
+  filePath: string,
+): Promise<Readonly<{ value: unknown; commitFile: CommitFile }>> {
   const before = await lstat(filePath);
   if (
     !before.isFile() ||
@@ -894,6 +1266,7 @@ async function readExistingJson(filePath: string): Promise<unknown> {
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
   );
   let bytes: Buffer | undefined;
+  let identity: Stats | undefined;
   let failure: unknown;
   try {
     const opened = await handle.stat();
@@ -908,6 +1281,7 @@ async function readExistingJson(filePath: string): Promise<unknown> {
     ) {
       throw new Error("existing metadata changed while reading");
     }
+    identity = after;
   } catch (error) {
     failure = error;
   }
@@ -916,12 +1290,58 @@ async function readExistingJson(filePath: string): Promise<unknown> {
   } catch (error) {
     failure ??= error;
   }
-  if (failure !== undefined || bytes === undefined) {
+  if (
+    failure !== undefined ||
+    bytes === undefined ||
+    identity === undefined
+  ) {
     throw failure ?? new Error("existing metadata could not be read");
   }
-  return JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-  );
+  return {
+    value: JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    ),
+    commitFile: {
+      path: filePath,
+      hash: createHash("sha256").update(bytes).digest("hex"),
+      identity,
+      bytes: bytes.byteLength,
+      maxBytes: MAX_NOTICE_BYTES,
+    },
+  };
+}
+
+async function snapshotVerifiedExisting(
+  filePath: string,
+  hash: string,
+  bytes: number,
+  maxBytes: number,
+): Promise<CommitFile> {
+  const before = await lstat(filePath);
+  if (
+    !before.isFile() ||
+    before.isSymbolicLink() ||
+    before.size !== bytes
+  ) {
+    throw new Error("existing font was not the expected regular file");
+  }
+  if (
+    (await checkNoOverwrite(filePath, hash, maxBytes)) !==
+    "already-present"
+  ) {
+    throw new Error("existing font did not match its provenance");
+  }
+  const after = await lstat(filePath);
+  if (!sameIdentity(before, after)) {
+    throw new Error("existing font changed while being inspected");
+  }
+  return {
+    path: filePath,
+    hash,
+    identity: after,
+    bytes,
+    maxBytes,
+  };
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
@@ -945,7 +1365,7 @@ function downloadWarnings(metadata: LicenseMetadata): string[] {
     ? [
         "ITF_FFL font binaries are for local use and must be excluded from redistributed packages.",
       ]
-    : metadata.notices.length === 0
+    : !fontPackagingPolicy(metadata).includeBinaries
       ? [
           "No official OFL notice was present, so packaging remains blocked.",
         ]
@@ -959,15 +1379,20 @@ async function existingCompleteDownload(options: Readonly<{
   sourceUrl: string;
   files: readonly DownloadedFile[];
   notices: LicenseMetadata["notices"];
+  signal: AbortSignal;
 }>): Promise<DownloadFontResult | undefined> {
   try {
+    const provenanceFile = await readExistingJson(
+      path.join(options.destination, "provenance.json"),
+    );
     const provenance = DownloadProvenanceSchema.parse(
-      await readExistingJson(
-        path.join(options.destination, "provenance.json"),
-      ),
+      provenanceFile.value,
+    );
+    const licenseFile = await readExistingJson(
+      path.join(options.destination, "license.json"),
     );
     const license = LicenseMetadataSchema.parse(
-      await readExistingJson(path.join(options.destination, "license.json")),
+      licenseFile.value,
     );
     const expectedPolicy =
       options.request.family.license.class === "OFL"
@@ -999,17 +1424,21 @@ async function existingCompleteDownload(options: Readonly<{
     ) {
       return undefined;
     }
+    const commitFiles: CommitFile[] = [
+      provenanceFile.commitFile,
+      licenseFile.commitFile,
+    ];
     for (const file of options.files) {
-      if (
-        (await checkNoOverwrite(
+      commitFiles.push(
+        await snapshotVerifiedExisting(
           path.join(options.destination, file.relativePath),
           file.hash.value.toLowerCase(),
+          file.bytes,
           MAX_FONT_BINARY_BYTES,
-        )) !== "already-present"
-      ) {
-        return undefined;
-      }
+        ),
+      );
     }
+    await finalCommitSweep(commitFiles, options.signal);
     return DownloadFontResultSchema.parse({
       destination: options.destination,
       files: provenance.files,
@@ -1035,14 +1464,16 @@ export async function downloadFont(
   const place = dependencies.place ?? atomicPlaceNoReplace;
   const stages: Stage[] = [];
   const placed: PlacedFile[] = [];
+  const commitFiles: CommitFile[] = [];
   try {
     if (signalOwner.signal.aborted) {
       throw blocked("The download operation was aborted.");
     }
+    const verified = verifiedRequest(request);
     const projectRoot = await assertCanonicalExistingRoot(
-      request.projectRoot,
+      verified.projectRoot,
     );
-    const { styles, downloadUrl } = selectStyles(request);
+    const { styles, downloadUrl } = selectStyles(verified);
     const archive = await fetchArchive(
       downloadUrl,
       dependencies,
@@ -1060,14 +1491,14 @@ export async function downloadFont(
     const classified = classifyExtractedFiles(
       extracted,
       styles,
-      request.family.name,
+      verified.family.name,
     );
     const relativeDestination =
-      request.destination ??
+      verified.destination ??
       path.join(
         ".fonts",
         "fontshare",
-        normalizeFamilyName(request.family.name),
+        normalizeFamilyName(verified.family.name),
       );
     validateRelativeProjectPath(
       pathImplementationForRoot(projectRoot),
@@ -1085,11 +1516,12 @@ export async function downloadFont(
     }));
     const existing = await existingCompleteDownload({
       destination,
-      request,
+      request: verified,
       styles,
       sourceUrl: archive.sourceUrl,
       files,
       notices: classified.notices,
+      signal: signalOwner.signal,
     });
     if (existing !== undefined) return existing;
     const downloadedAt = dependencies.clock().toISOString();
@@ -1097,33 +1529,33 @@ export async function downloadFont(
       throw blocked("The injected download clock returned an invalid date.");
     }
     const licenseEvidence = LicenseEvidenceSchema.parse(
-      request.family.license,
+      verified.family.license,
     );
     const provenance = {
-      familyId: request.family.id,
-      familyName: request.family.name,
+      familyId: verified.family.id,
+      familyName: verified.family.name,
       styleIds: styles.map((style) => style.id),
       sourceUrl: archive.sourceUrl,
-      provider: request.family.provider,
+      provider: verified.family.provider,
       downloadedAt,
       license: licenseEvidence,
       files,
     };
     const licenseMetadata = LicenseMetadataSchema.parse({
-      familyId: request.family.id,
-      class: request.family.license.class,
-      sourceUrl: request.family.license.sourceUrl,
+      familyId: verified.family.id,
+      class: verified.family.license.class,
+      sourceUrl: verified.family.license.sourceUrl,
       retrievedAt:
-        request.family.license.retrievedAt ??
-        request.family.retrievedAt,
-      redistributable: request.family.license.class === "OFL",
+        verified.family.license.retrievedAt ??
+        verified.family.retrievedAt,
+      redistributable: verified.family.license.class === "OFL",
       exclusionPolicy:
-        request.family.license.class === "OFL"
+        verified.family.license.class === "OFL"
           ? "bundle-with-notices"
           : "exclude-font-binaries",
-      ...(request.family.license.evidenceText === undefined
+      ...(verified.family.license.evidenceText === undefined
         ? {}
-        : { evidenceText: request.family.license.evidenceText }),
+        : { evidenceText: verified.family.license.evidenceText }),
       notices: classified.notices,
     });
     const stagedValues = [
@@ -1161,13 +1593,52 @@ export async function downloadFont(
         throw blocked("The download operation was aborted.");
       }
       const stage = stages[index]!;
-      const outcome = await place({
-        projectRoot,
-        stagedPath: stage.path,
-        destinationPath: stage.destinationPath,
-        expectedHash: stage.hash,
-        maxBytes: stagedValues[index]!.maxBytes,
-      });
+      let identityBeforePlacement: Stats | undefined;
+      try {
+        identityBeforePlacement = await lstat(stage.destinationPath);
+      } catch (error) {
+        if (!isMissing(error)) {
+          throw blocked(
+            "A placement destination could not be inspected before publication.",
+          );
+        }
+        identityBeforePlacement = undefined;
+      }
+      let outcome: "placed" | "already-present";
+      try {
+        outcome = await place({
+          projectRoot,
+          stagedPath: stage.path,
+          destinationPath: stage.destinationPath,
+          expectedHash: stage.hash,
+          signal: signalOwner.signal,
+          maxBytes: stagedValues[index]!.maxBytes,
+        });
+      } catch (error) {
+        try {
+          const owned = await captureOwnedStageDestination(
+            stage,
+            identityBeforePlacement,
+          );
+          if (owned !== undefined) placed.push(owned);
+        } catch {
+          // Preserve the stable placement failure; unknown identities are kept.
+        }
+        throw error;
+      }
+      const owned = await captureOwnedStageDestination(
+        stage,
+        identityBeforePlacement,
+      );
+      if (owned !== undefined) placed.push(owned);
+      if (
+        (outcome !== "placed" && outcome !== "already-present") ||
+        (outcome === "placed") !== (owned !== undefined)
+      ) {
+        throw blocked(
+          "A placement dependency returned an invalid ownership result.",
+        );
+      }
       const verified = await checkNoOverwrite(
         stage.destinationPath,
         stage.hash,
@@ -1178,26 +1649,38 @@ export async function downloadFont(
           "A placement result did not identify a verified destination file.",
         );
       }
+      const finalIdentity = await lstat(stage.destinationPath);
       if (outcome === "placed") {
-        const finalIdentity = await lstat(stage.destinationPath);
-        if (!sameInode(stage.identity, finalIdentity)) {
+        if (
+          owned === undefined ||
+          !sameIdentity(owned.identity, finalIdentity)
+        ) {
           throw blocked(
             "A newly placed file changed identity before it could be recorded.",
           );
         }
         allAlreadyPresent = false;
-        placed.push({
-          path: stage.destinationPath,
-          hash: stage.hash,
-          identity: finalIdentity,
-        });
       }
+      commitFiles.push({
+        path: stage.destinationPath,
+        hash: stage.hash,
+        identity: finalIdentity,
+        bytes: stage.bytes,
+        maxBytes: stagedValues[index]!.maxBytes,
+      });
+      if (signalOwner.signal.aborted) {
+        throw blocked("The download operation was aborted.");
+      }
+    }
+    await finalCommitSweep(commitFiles, signalOwner.signal);
+    if (signalOwner.signal.aborted) {
+      throw blocked("The download operation was aborted.");
     }
     return DownloadFontResultSchema.parse({
       destination,
       files,
       provenance,
-      redistributable: request.family.license.class === "OFL",
+      redistributable: verified.family.license.class === "OFL",
       alreadyPresent: allAlreadyPresent,
       warnings:
         downloadWarnings(licenseMetadata),

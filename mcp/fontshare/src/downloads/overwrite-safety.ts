@@ -25,6 +25,7 @@ export type AtomicPlacementOptions = Readonly<{
   stagedPath: string;
   destinationPath: string;
   expectedHash: string;
+  signal: AbortSignal;
   maxBytes?: number;
 }>;
 
@@ -38,6 +39,24 @@ function safetyError(
   details: Readonly<Record<string, unknown>> = {},
 ): FontshareError {
   return new FontshareError(code, message, details);
+}
+
+function assertPlacementSignal(signal: AbortSignal): void {
+  if (!(signal instanceof AbortSignal)) {
+    throw safetyError(
+      "DOWNLOAD_BLOCKED",
+      "Atomic placement requires an operation AbortSignal.",
+    );
+  }
+}
+
+function throwIfPlacementAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw safetyError(
+      "DOWNLOAD_BLOCKED",
+      "Atomic placement was aborted.",
+    );
+  }
 }
 
 function errorCode(error: unknown): unknown {
@@ -472,8 +491,11 @@ export async function atomicPlaceNoReplace(
     stagedPath,
     destinationPath,
     expectedHash,
+    signal,
     maxBytes = MAX_FONT_BINARY_BYTES,
   } = options;
+  assertPlacementSignal(signal);
+  throwIfPlacementAborted(signal);
   assertHash(expectedHash);
   const checkedBytes = checkedMaxBytes(maxBytes);
 
@@ -549,6 +571,7 @@ export async function atomicPlaceNoReplace(
       "The staged file disappeared before atomic placement.",
     );
   }
+  throwIfPlacementAborted(signal);
 
   try {
     await link(stagedPath, destinationPath);
@@ -581,6 +604,7 @@ export async function atomicPlaceNoReplace(
       if (failure !== undefined) {
         throw failure;
       }
+      throwIfPlacementAborted(signal);
       return outcome!;
     }
     try {
@@ -591,6 +615,30 @@ export async function atomicPlaceNoReplace(
     throw safetyError(
       "DOWNLOAD_BLOCKED",
       "Atomic no-replace placement was unavailable.",
+    );
+  }
+
+  if (signal.aborted) {
+    let cleanupFailure: unknown;
+    try {
+      const linkedIdentity = await lstat(destinationPath);
+      if (sameInode(linkedIdentity, stageIdentity)) {
+        await unlinkIfIdentity(destinationPath, linkedIdentity);
+      }
+    } catch (error) {
+      cleanupFailure = error;
+    }
+    try {
+      await unlinkIfIdentity(stagedPath, stageIdentity);
+    } catch (error) {
+      cleanupFailure ??= error;
+    }
+    if (cleanupFailure !== undefined) {
+      throw cleanupFailure;
+    }
+    throw safetyError(
+      "DOWNLOAD_BLOCKED",
+      "Atomic placement was aborted after publication and rolled back.",
     );
   }
 
@@ -676,6 +724,12 @@ export async function atomicPlaceNoReplace(
       );
     }
     await inspectExistingFile(destinationPath, expectedHash, checkedBytes);
+    if (signal.aborted) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "Atomic placement was aborted before completion.",
+      );
+    }
   } catch (error) {
     try {
       await unlinkIfIdentity(destinationPath, finalIdentity);

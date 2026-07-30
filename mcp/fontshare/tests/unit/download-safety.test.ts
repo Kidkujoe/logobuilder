@@ -1466,6 +1466,32 @@ describe("no-overwrite checks", () => {
 });
 
 describe("atomicPlaceNoReplace", () => {
+  it("rejects an already-aborted placement before publishing anything", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font");
+    const controller = new AbortController();
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+    controller.abort("deadline");
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+        signal: controller.signal,
+      }),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    await expect(access(destinationPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(access(stagedPath)).resolves.toBeUndefined();
+  });
+
   it.runIf(process.platform === "win32")(
     "rejects a Windows case alias without unlinking the staged destination",
     async () => {
@@ -1483,6 +1509,7 @@ describe("atomicPlaceNoReplace", () => {
           stagedPath,
           destinationPath,
           expectedHash: sha256(bytes),
+          signal: new AbortController().signal,
         }),
       ).rejects.toEqual(expectCode("UNSAFE_PATH"));
       await expect(access(stagedPath)).resolves.toBeUndefined();
@@ -1506,6 +1533,7 @@ describe("atomicPlaceNoReplace", () => {
           stagedPath,
           destinationPath,
           expectedHash: sha256(bytes),
+          signal: new AbortController().signal,
         }),
       ).resolves.toBe("placed");
       await expect(readFile(destinationPath)).resolves.toEqual(
@@ -1529,6 +1557,7 @@ describe("atomicPlaceNoReplace", () => {
         stagedPath,
         destinationPath,
         expectedHash: sha256(bytes),
+        signal: new AbortController().signal,
       }),
     ).resolves.toBe("placed");
     await expect(readFile(destinationPath)).resolves.toEqual(Buffer.from(bytes));
@@ -1551,6 +1580,7 @@ describe("atomicPlaceNoReplace", () => {
         stagedPath,
         destinationPath,
         expectedHash: sha256(bytes),
+        signal: new AbortController().signal,
       }),
     ).resolves.toBe("already-present");
     await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
@@ -1572,6 +1602,7 @@ describe("atomicPlaceNoReplace", () => {
         stagedPath,
         destinationPath,
         expectedHash: sha256(staged),
+        signal: new AbortController().signal,
       }),
     ).rejects.toEqual(expectCode("FILE_EXISTS"));
     await expect(readFile(destinationPath, "utf8")).resolves.toBe("existing");
@@ -1593,6 +1624,7 @@ describe("atomicPlaceNoReplace", () => {
         stagedPath,
         destinationPath,
         expectedHash: sha256(bytes),
+        signal: new AbortController().signal,
       }),
     ).rejects.toEqual(expectCode("UNSAFE_PATH"));
     await expect(access(stagedPath)).resolves.toBeUndefined();
@@ -1615,6 +1647,7 @@ describe("atomicPlaceNoReplace", () => {
         stagedPath,
         destinationPath,
         expectedHash: sha256(bytes),
+        signal: new AbortController().signal,
       }),
     ).rejects.toEqual(expectCode("UNSAFE_PATH"));
     await expect(access(outsideStage)).resolves.toBeUndefined();
