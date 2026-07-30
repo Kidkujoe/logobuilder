@@ -54,7 +54,10 @@ import {
 import {
   atomicPlaceNoReplace,
   checkNoOverwrite,
+  verifyAtomicPlacementReceipt,
+  type AtomicPlacementIdentity,
   type AtomicPlacementOptions,
+  type AtomicPlacementResult,
 } from "./overwrite-safety.js";
 import {
   assertCanonicalExistingRoot,
@@ -133,7 +136,7 @@ export type DownloadFontDependencies = Readonly<{
   redirectPolicy?: RedirectPolicy;
   place?: (
     options: AtomicPlacementOptions,
-  ) => Promise<"placed" | "already-present">;
+  ) => Promise<AtomicPlacementResult>;
 }>;
 
 export type FontSemanticSummary = Readonly<{
@@ -199,14 +202,16 @@ type Stage = Readonly<{
 type PlacedFile = Readonly<{
   path: string;
   hash: string;
-  identity: Stats;
+  identity: AtomicPlacementIdentity;
 }>;
 
-type CommitFile = PlacedFile &
-  Readonly<{
-    bytes: number;
-    maxBytes: number;
-  }>;
+type CommitFile = Readonly<{
+  path: string;
+  hash: string;
+  identity: Stats;
+  bytes: number;
+  maxBytes: number;
+}>;
 
 function blocked(
   message: string,
@@ -237,12 +242,16 @@ function sameIdentity(left: Stats, right: Stats): boolean {
   );
 }
 
-function sameInode(left: Stats, right: Stats): boolean {
+function samePlacementIdentity(
+  left: AtomicPlacementIdentity,
+  right: Stats,
+): boolean {
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&
     left.size === right.size &&
-    left.isFile() &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs &&
     right.isFile()
   );
 }
@@ -312,6 +321,24 @@ function expectedSemanticStyle(style: FontStyle): string {
   }
   return name;
 }
+
+const NORMAL_VARIABLE_SUBFAMILIES = new Set([
+  "normal",
+  "regular",
+  "roman",
+  "variable",
+]);
+const WIDTH_CLASS_PERCENT = new Map([
+  [1, 50],
+  [2, 62.5],
+  [3, 75],
+  [4, 87.5],
+  [5, 100],
+  [6, 112.5],
+  [7, 125],
+  [8, 150],
+  [9, 200],
+]);
 
 /**
  * Performs bounded container validation and then forces fontkit's lazy
@@ -465,12 +492,32 @@ function assertSelectedStyleSemantics(
   const variableFamilyIdentity = `${familyToken}${variableStyle}`;
   const decodedFamily = comparisonToken(semantics.familyName);
   const decodedSubfamily = comparisonToken(semantics.subfamilyName);
+  const decodedFullName = comparisonToken(semantics.fullName);
+  const decodedPostscriptName = comparisonToken(
+    semantics.postscriptName,
+  );
+  const variableSlant = style.slant ?? "normal";
+  const variableSubfamilyAgrees =
+    variableSlant === "normal"
+      ? NORMAL_VARIABLE_SUBFAMILIES.has(decodedSubfamily)
+      : decodedSubfamily === variableSlant ||
+        decodedSubfamily === expectedStyle;
+  const variableFullNamesAgree =
+    variableSlant === "normal"
+      ? [
+          variableFamilyIdentity,
+          `${variableFamilyIdentity}${decodedSubfamily}`,
+        ].includes(decodedFullName) &&
+        [
+          variableFamilyIdentity,
+          `${variableFamilyIdentity}${decodedSubfamily}`,
+        ].includes(decodedPostscriptName)
+      : decodedFullName === expectedIdentity &&
+        decodedPostscriptName === expectedIdentity;
   const identityNamesAgree =
     style.variable === true
       ? decodedFamily === variableFamilyIdentity &&
-        (style.slant === "normal" ||
-          style.slant === undefined ||
-          decodedSubfamily.includes(style.slant))
+        variableSubfamilyAgrees
       : (decodedFamily === familyToken &&
           decodedSubfamily === expectedStyle) ||
         (decodedFamily === expectedIdentity &&
@@ -479,20 +526,9 @@ function assertSelectedStyleSemantics(
           `${decodedFamily}${decodedSubfamily}` === expectedIdentity);
   const fullAndPostscriptAgree =
     style.variable === true
-      ? [
-          variableFamilyIdentity,
-          `${variableFamilyIdentity}${decodedSubfamily}`,
-        ].includes(
-          comparisonToken(semantics.fullName),
-        ) &&
-        [
-          variableFamilyIdentity,
-          `${variableFamilyIdentity}${decodedSubfamily}`,
-        ].includes(
-          comparisonToken(semantics.postscriptName),
-        )
-      : comparisonToken(semantics.fullName) === expectedIdentity &&
-        comparisonToken(semantics.postscriptName) === expectedIdentity;
+      ? variableFullNamesAgree
+      : decodedFullName === expectedIdentity &&
+        decodedPostscriptName === expectedIdentity;
   if (
     !identityNamesAgree ||
     !fullAndPostscriptAgree
@@ -567,9 +603,36 @@ function assertSelectedStyleSemantics(
       decodedByNormalizedTag.set(normalizedTag, axis);
     }
     const expectedTags = new Set<string>();
+    const expectedWidthDefault =
+      style.width === undefined
+        ? undefined
+        : WIDTH_CLASS_PERCENT.get(style.width);
+    const weightAxis = decodedByNormalizedTag.get("wght");
+    const widthAxis = decodedByNormalizedTag.get("wdth");
+    const italicAxis = decodedByNormalizedTag.get("ital");
+    const slantAxis = decodedByNormalizedTag.get("slnt");
+    const styleAxisValuesAgree =
+      (style.weight === undefined ||
+        weightAxis === undefined ||
+        weightAxis.default === style.weight) &&
+      (expectedWidthDefault === undefined ||
+        widthAxis === undefined ||
+        widthAxis.default === expectedWidthDefault) &&
+      (style.slant === undefined ||
+        italicAxis === undefined ||
+        (style.slant === "normal"
+          ? italicAxis.default === 0
+          : style.slant === "italic" &&
+            italicAxis.default === 1)) &&
+      (style.slant === undefined ||
+        slantAxis === undefined ||
+        (style.slant === "normal"
+          ? slantAxis.default === 0
+          : slantAxis.default !== 0));
     const axesAgree =
       decodedTagsAreExact &&
       decodedAxes.length === declaredAxes.length &&
+      styleAxisValuesAgree &&
       declaredAxes.every((axis) => {
         const normalizedTag = normalizedAxisTag(axis.tag);
         if (
@@ -1042,13 +1105,17 @@ function isDiscardedAncillary(
   const directories = segments
     .slice(0, -1)
     .map((segment) => segment.toLowerCase());
+  const archiveRoot = comparisonToken(segments[0]!);
+  const familyArchiveRoot =
+    archiveRoot === family || archiveRoot === `${family}complete`;
+  const genericArchiveRoot = ["fonts", "web", "webfonts"].includes(
+    archiveRoot,
+  );
   const webLocation =
-    directories.includes("web") || directories.includes("webfonts");
+    (familyArchiveRoot || genericArchiveRoot) &&
+    (directories.includes("web") || directories.includes("webfonts"));
   const familyRootReadme =
-    segments.length === 2 &&
-    [family, `${family}complete`].includes(
-      comparisonToken(segments[0]!),
-    );
+    segments.length === 2 && familyArchiveRoot;
   const knownStyleIdentity = familyStyles.some(
     (style) => stem === `${family}${expectedSemanticStyle(style)}`,
   );
@@ -1299,7 +1366,7 @@ async function cleanupStage(stage: Stage): Promise<void> {
 async function rollbackPlaced(file: PlacedFile): Promise<void> {
   try {
     const before = await lstat(file.path);
-    if (!sameIdentity(file.identity, before)) return;
+    if (!samePlacementIdentity(file.identity, before)) return;
     const bytes = await readFile(file.path);
     const after = await lstat(file.path);
     if (
@@ -1317,58 +1384,28 @@ async function rollbackPlaced(file: PlacedFile): Promise<void> {
   }
 }
 
-async function captureOwnedStageDestination(
-  stage: Stage,
+async function destinationChangedDuringPlacement(
+  destinationPath: string,
   identityBeforePlacement: Stats | undefined,
-): Promise<PlacedFile | undefined> {
+): Promise<boolean> {
   try {
-    const identity = await lstat(stage.destinationPath);
-    const newlyPublished =
+    const identity = await lstat(destinationPath);
+    return (
       identityBeforePlacement === undefined ||
-      !sameInode(identityBeforePlacement, identity);
-    if (
-      !newlyPublished ||
-      !identity.isFile() ||
-      identity.isSymbolicLink()
-    ) {
-      return undefined;
-    }
-    if (
-      !sameInode(stage.identity, identity) &&
-      (await checkNoOverwrite(
-        stage.destinationPath,
-        stage.hash,
-        stage.bytes,
-      )) !== "already-present"
-    ) {
-      return undefined;
-    }
-    const after = await lstat(stage.destinationPath);
-    if (!sameIdentity(identity, after)) {
-      return undefined;
-    }
-    return {
-      path: stage.destinationPath,
-      hash: stage.hash,
-      identity: after,
-    };
+      !sameIdentity(identityBeforePlacement, identity)
+    );
   } catch (error) {
-    if (isMissing(error)) return undefined;
+    if (isMissing(error)) return false;
     throw blocked(
-      "A placement destination could not be inspected for ownership.",
+      "A placement destination could not be inspected after publication.",
     );
   }
 }
 
-async function stageIdentityRemainsOwned(stage: Stage): Promise<boolean> {
-  try {
-    return sameIdentity(stage.identity, await lstat(stage.path));
-  } catch (error) {
-    if (isMissing(error)) return false;
-    throw blocked(
-      "A staged file could not be inspected during ownership reconciliation.",
-    );
-  }
+function ambiguousPlacementError(): FontshareError {
+  return blocked(
+    "Cleanup warning: a placement destination appeared without a valid atomic ownership receipt and was preserved.",
+  );
 }
 
 async function finalCommitSweep(
@@ -1783,9 +1820,9 @@ export async function downloadFont(
         }
         identityBeforePlacement = undefined;
       }
-      let outcome: "placed" | "already-present";
+      let placement: AtomicPlacementResult;
       try {
-        outcome = await place({
+        placement = await place({
           projectRoot,
           stagedPath: stage.path,
           destinationPath: stage.destinationPath,
@@ -1794,48 +1831,53 @@ export async function downloadFont(
           maxBytes: stagedValues[index]!.maxBytes,
         });
       } catch (error) {
-        try {
-          const owned = await captureOwnedStageDestination(
-            stage,
+        if (
+          await destinationChangedDuringPlacement(
+            stage.destinationPath,
             identityBeforePlacement,
-          );
-          if (owned !== undefined) placed.push(owned);
-        } catch {
-          // Preserve the stable placement failure; unknown identities are kept.
+          )
+        ) {
+          throw ambiguousPlacementError();
         }
         throw error;
       }
-      const owned = await captureOwnedStageDestination(
-        stage,
-        identityBeforePlacement,
-      );
-      const linkedOwnership =
-        owned !== undefined && sameInode(stage.identity, owned.identity)
-          ? owned
-          : undefined;
-      const copiedOwnership =
-        owned !== undefined &&
-        linkedOwnership === undefined &&
-        (await stageIdentityRemainsOwned(stage))
-          ? owned
-          : undefined;
-      if (outcome === "placed") {
-        const operationOwnership =
-          linkedOwnership ?? copiedOwnership;
-        if (operationOwnership !== undefined) {
-          placed.push(operationOwnership);
-        }
-      } else if (owned !== undefined) {
-        placed.push(owned);
-      }
+      const destinationChanged =
+        await destinationChangedDuringPlacement(
+          stage.destinationPath,
+          identityBeforePlacement,
+        );
       if (
-        (outcome !== "placed" && outcome !== "already-present") ||
-        (outcome === "placed") !== (linkedOwnership !== undefined) ||
-        (outcome === "already-present" && owned !== undefined)
+        typeof placement !== "object" ||
+        placement === null ||
+        !("outcome" in placement) ||
+        (placement.outcome !== "placed" &&
+          placement.outcome !== "already-present")
       ) {
+        if (destinationChanged) throw ambiguousPlacementError();
         throw blocked(
           "A placement dependency returned an invalid ownership result.",
         );
+      }
+      let receiptIdentity: AtomicPlacementIdentity | undefined;
+      if (placement.outcome === "placed") {
+        receiptIdentity = verifyAtomicPlacementReceipt(
+          placement.receipt,
+          stage.destinationPath,
+          stage.hash,
+        );
+        if (receiptIdentity === undefined) {
+          if (destinationChanged) throw ambiguousPlacementError();
+          throw blocked(
+            "A placement dependency returned an invalid ownership receipt.",
+          );
+        }
+        placed.push({
+          path: stage.destinationPath,
+          hash: stage.hash,
+          identity: receiptIdentity,
+        });
+      } else if (destinationChanged) {
+        throw ambiguousPlacementError();
       }
       const verified = await checkNoOverwrite(
         stage.destinationPath,
@@ -1848,10 +1890,10 @@ export async function downloadFont(
         );
       }
       const finalIdentity = await lstat(stage.destinationPath);
-      if (outcome === "placed") {
+      if (placement.outcome === "placed") {
         if (
-          linkedOwnership === undefined ||
-          !sameIdentity(linkedOwnership.identity, finalIdentity)
+          receiptIdentity === undefined ||
+          !samePlacementIdentity(receiptIdentity, finalIdentity)
         ) {
           throw blocked(
             "A newly placed file changed identity before it could be recorded.",

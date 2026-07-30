@@ -29,6 +29,77 @@ export type AtomicPlacementOptions = Readonly<{
   maxBytes?: number;
 }>;
 
+export type AtomicPlacementIdentity = Readonly<{
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}>;
+
+export type AtomicPlacementReceipt = Readonly<{
+  destinationPath: string;
+  expectedHash: string;
+  identity: AtomicPlacementIdentity;
+}>;
+
+export type AtomicPlacementResult =
+  | Readonly<{
+      outcome: "placed";
+      receipt: AtomicPlacementReceipt;
+    }>
+  | Readonly<{
+      outcome: "already-present";
+    }>;
+
+const issuedPlacementReceipts = new WeakSet<object>();
+const ALREADY_PRESENT_RESULT: AtomicPlacementResult = Object.freeze({
+  outcome: "already-present",
+});
+
+function placementIdentity(identity: Stats): AtomicPlacementIdentity {
+  return Object.freeze({
+    dev: identity.dev,
+    ino: identity.ino,
+    size: identity.size,
+    mtimeMs: identity.mtimeMs,
+    ctimeMs: identity.ctimeMs,
+  });
+}
+
+function issuePlacementReceipt(
+  destinationPath: string,
+  expectedHash: string,
+  identity: Stats,
+): AtomicPlacementResult {
+  const receipt: AtomicPlacementReceipt = Object.freeze({
+    destinationPath,
+    expectedHash,
+    identity: placementIdentity(identity),
+  });
+  issuedPlacementReceipts.add(receipt);
+  return Object.freeze({ outcome: "placed", receipt });
+}
+
+export function verifyAtomicPlacementReceipt(
+  receipt: unknown,
+  destinationPath: string,
+  expectedHash: string,
+): AtomicPlacementIdentity | undefined {
+  if (
+    typeof receipt !== "object" ||
+    receipt === null ||
+    !issuedPlacementReceipts.has(receipt)
+  ) {
+    return undefined;
+  }
+  const issued = receipt as AtomicPlacementReceipt;
+  return issued.destinationPath === destinationPath &&
+    issued.expectedHash === expectedHash
+    ? issued.identity
+    : undefined;
+}
+
 function safetyError(
   code:
     | "DOWNLOAD_BLOCKED"
@@ -485,7 +556,7 @@ async function unlinkIfIdentity(
  */
 export async function atomicPlaceNoReplace(
   options: AtomicPlacementOptions,
-): Promise<"placed" | "already-present"> {
+): Promise<AtomicPlacementResult> {
   const {
     projectRoot,
     stagedPath,
@@ -605,7 +676,7 @@ export async function atomicPlaceNoReplace(
         throw failure;
       }
       throwIfPlacementAborted(signal);
-      return outcome!;
+      return ALREADY_PRESENT_RESULT;
     }
     try {
       await unlinkIfIdentity(stagedPath, stageIdentity);
@@ -709,6 +780,7 @@ export async function atomicPlaceNoReplace(
   }
 
   await unlinkIfIdentity(stagedPath, stageIdentity);
+  let createdIdentity: Stats;
   try {
     const settledParent = await validateExistingDestinationParent(
       projectRoot,
@@ -723,7 +795,22 @@ export async function atomicPlaceNoReplace(
         "The destination parent changed before placement completed.",
       );
     }
+    createdIdentity = await lstat(destinationPath);
+    if (!sameInode(finalIdentity, createdIdentity)) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "The created file identity changed before placement completed.",
+      );
+    }
     await inspectExistingFile(destinationPath, expectedHash, checkedBytes);
+    const verifiedIdentity = await lstat(destinationPath);
+    if (!sameFileIdentity(createdIdentity, verifiedIdentity)) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "The created file identity changed during final verification.",
+      );
+    }
+    createdIdentity = verifiedIdentity;
     if (signal.aborted) {
       throw safetyError(
         "DOWNLOAD_BLOCKED",
@@ -738,5 +825,9 @@ export async function atomicPlaceNoReplace(
     }
     throw error;
   }
-  return "placed";
+  return issuePlacementReceipt(
+    destinationPath,
+    expectedHash,
+    createdIdentity,
+  );
 }

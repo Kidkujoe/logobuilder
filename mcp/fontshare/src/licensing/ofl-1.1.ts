@@ -144,16 +144,87 @@ if (
   throw new Error("The bundled canonical SIL OFL 1.1 body changed.");
 }
 
-function isCopyrightParagraph(paragraph: string): boolean {
-  const lines = paragraph.split("\n");
-  if (!/^Copyright \(c\) \S.+$/.test(lines[0] ?? "")) {
+const COPYRIGHT_LINE =
+  /^Copyright \(c\) (?<dates><dates>|\d{4}(?:\s*[-–]\s*\d{4})?(?:\s*,\s*\d{4}(?:\s*[-–]\s*\d{4})?)*),? (?<holder>.+) \((?<contact>[^()\r\n]+)\)(?<ending>[,.])$/u;
+const RESERVED_NAME_LINE =
+  /^with Reserved Font Name (?<names>.+)\.$/u;
+const CONTROLLED_HOLDER_PLACEHOLDER =
+  /^<(?:additional )?Copyright Holder>$/;
+const CONTROLLED_RESERVED_PLACEHOLDER =
+  /^<(?:additional )?Reserved Font Name>$/;
+const CONFLICTING_PREFACE_TERMS =
+  /(?:\bnon[- ]commercial\b|\b(?:condition|license|licensed|permission|permit|prohibit|redistribut|relicense|restrict|revok)(?:[a-z]*)\b)/iu;
+
+function isControlledHolder(value: string): boolean {
+  return (
+    CONTROLLED_HOLDER_PLACEHOLDER.test(value) ||
+    (value.length <= 300 &&
+      !CONFLICTING_PREFACE_TERMS.test(value) &&
+      /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} &'’.,+/_-]*$/u.test(
+        value,
+      ))
+  );
+}
+
+function isControlledContact(value: string): boolean {
+  if (value === "<URL|email>") {
+    return true;
+  }
+  if (
+    /^[^\s@()]+@[^\s@()]+\.[^\s@()]+$/u.test(value)
+  ) {
+    return true;
+  }
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      url.username === "" &&
+      url.password === ""
+    );
+  } catch {
     return false;
   }
-  return lines
-    .slice(1)
-    .every((line) =>
-      /^with Reserved Font Name \S.*\.$/.test(line),
+}
+
+function isControlledReservedNames(value: string): boolean {
+  if (CONTROLLED_RESERVED_PLACEHOLDER.test(value)) {
+    return true;
+  }
+  return (
+    value.length <= 500 &&
+    !CONFLICTING_PREFACE_TERMS.test(value) &&
+    /^"[^"\r\n]{1,200}"(?:,\s*"[^"\r\n]{1,200}")*$/u.test(
+      value,
+    )
+  );
+}
+
+function isCopyrightParagraph(paragraph: string): boolean {
+  const lines = paragraph.split("\n");
+  const copyright = COPYRIGHT_LINE.exec(lines[0] ?? "");
+  if (
+    copyright?.groups === undefined ||
+    !isControlledHolder(copyright.groups.holder ?? "") ||
+    !isControlledContact(copyright.groups.contact ?? "") ||
+    CONFLICTING_PREFACE_TERMS.test(lines[0] ?? "")
+  ) {
+    return false;
+  }
+  const reservedNames = lines.slice(1);
+  if (
+    reservedNames.length > 0 &&
+    copyright.groups.ending !== ","
+  ) {
+    return false;
+  }
+  return reservedNames.every((line) => {
+    const reserved = RESERVED_NAME_LINE.exec(line);
+    return (
+      reserved?.groups !== undefined &&
+      isControlledReservedNames(reserved.groups.names ?? "")
     );
+  });
 }
 
 function isControlledPreface(preface: string): boolean {

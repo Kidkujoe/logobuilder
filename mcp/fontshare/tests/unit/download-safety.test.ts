@@ -1590,7 +1590,10 @@ describe("atomicPlaceNoReplace", () => {
           expectedHash: sha256(bytes),
           signal: new AbortController().signal,
         }),
-      ).resolves.toBe("placed");
+      ).resolves.toEqual({
+        outcome: "placed",
+        receipt: expect.any(Object),
+      });
       await expect(readFile(destinationPath)).resolves.toEqual(
         Buffer.from(bytes),
       );
@@ -1614,7 +1617,10 @@ describe("atomicPlaceNoReplace", () => {
         expectedHash: sha256(bytes),
         signal: new AbortController().signal,
       }),
-    ).resolves.toBe("placed");
+    ).resolves.toEqual({
+      outcome: "placed",
+      receipt: expect.any(Object),
+    });
     await expect(readFile(destinationPath)).resolves.toEqual(Buffer.from(bytes));
     await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
@@ -1637,7 +1643,7 @@ describe("atomicPlaceNoReplace", () => {
         expectedHash: sha256(bytes),
         signal: new AbortController().signal,
       }),
-    ).resolves.toBe("already-present");
+    ).resolves.toEqual({ outcome: "already-present" });
     await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
