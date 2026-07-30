@@ -8,6 +8,106 @@ export const MAX_FONT_BINARY_BYTES = 32 * 1024 * 1024;
 
 type ByteRange = Readonly<{ start: number; end: number }>;
 
+const WOFF2_KNOWN_TAGS = Object.freeze([
+  "cmap",
+  "head",
+  "hhea",
+  "hmtx",
+  "maxp",
+  "name",
+  "OS/2",
+  "post",
+  "cvt ",
+  "fpgm",
+  "glyf",
+  "loca",
+  "prep",
+  "CFF ",
+  "VORG",
+  "EBDT",
+  "EBLC",
+  "gasp",
+  "hdmx",
+  "kern",
+  "LTSH",
+  "PCLT",
+  "VDMX",
+  "vhea",
+  "vmtx",
+  "BASE",
+  "GDEF",
+  "GPOS",
+  "GSUB",
+  "EBSC",
+  "JSTF",
+  "MATH",
+  "CBDT",
+  "CBLC",
+  "COLR",
+  "CPAL",
+  "SVG ",
+  "sbix",
+  "acnt",
+  "avar",
+  "bdat",
+  "bloc",
+  "bsln",
+  "cvar",
+  "fdsc",
+  "feat",
+  "fmtx",
+  "fvar",
+  "gvar",
+  "hsty",
+  "just",
+  "lcar",
+  "mort",
+  "morx",
+  "opbd",
+  "prop",
+  "trak",
+  "Zapf",
+  "Silf",
+  "Glat",
+  "Gloc",
+  "Feat",
+  "Sill",
+]);
+
+function tagValue(tag: string): number {
+  return (
+    tag.charCodeAt(0) * 0x1000000 +
+    tag.charCodeAt(1) * 0x10000 +
+    tag.charCodeAt(2) * 0x100 +
+    tag.charCodeAt(3)
+  );
+}
+
+const GLYF_TAG = tagValue("glyf");
+const LOCA_TAG = tagValue("loca");
+const HMTX_TAG = tagValue("hmtx");
+
+function woff2TransformKind(
+  tag: number,
+  version: number,
+): "null" | "transformed" | undefined {
+  if (tag === GLYF_TAG || tag === LOCA_TAG) {
+    return version === 0
+      ? "transformed"
+      : version === 3
+        ? "null"
+        : undefined;
+  }
+  if (tag === HMTX_TAG) {
+    return version === 0
+      ? "null"
+      : version === 1
+        ? "transformed"
+        : undefined;
+  }
+  return version === 0 ? "null" : undefined;
+}
+
 function unsupported(): FontshareError {
   return new FontshareError(
     "UNSUPPORTED_FONT_FORMAT",
@@ -255,7 +355,7 @@ function validWoff2(bytes: Uint8Array): boolean {
 
   let cursor = 48;
   let calculatedSfntSize = 12 + tables * 16;
-  const tags = new Set<string>();
+  const tags = new Set<number>();
   for (let index = 0; index < tables; index += 1) {
     if (cursor >= length) {
       return false;
@@ -263,13 +363,19 @@ function validWoff2(bytes: Uint8Array): boolean {
     const flags = bytes[cursor++]!;
     const tagIndex = flags & 0x3f;
     const transformVersion = flags >> 6;
-    let tag = `known:${tagIndex}`;
+    let tag: number;
     if (tagIndex === 0x3f) {
       if (cursor + 4 > length) {
         return false;
       }
-      tag = `custom:${header.getUint32(cursor)}`;
+      tag = header.getUint32(cursor);
       cursor += 4;
+    } else {
+      const knownTag = WOFF2_KNOWN_TAGS[tagIndex];
+      if (knownTag === undefined) {
+        return false;
+      }
+      tag = tagValue(knownTag);
     }
     if (tags.has(tag)) {
       return false;
@@ -283,16 +389,16 @@ function validWoff2(bytes: Uint8Array): boolean {
     cursor = original.next;
     calculatedSfntSize += aligned4(original.value);
 
-    const transformed =
-      tagIndex === 10 || tagIndex === 11
-        ? transformVersion === 0
-        : transformVersion !== 0;
-    if (transformed) {
+    const transformKind = woff2TransformKind(tag, transformVersion);
+    if (transformKind === undefined) {
+      return false;
+    }
+    if (transformKind === "transformed") {
       const transformedLength = readUIntBase128(bytes, cursor);
       if (transformedLength === undefined) {
         return false;
       }
-      if (tagIndex === 11 && transformedLength.value !== 0) {
+      if (tag === LOCA_TAG && transformedLength.value !== 0) {
         return false;
       }
       cursor = transformedLength.next;

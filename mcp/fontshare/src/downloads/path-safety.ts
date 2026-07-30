@@ -11,7 +11,7 @@ export type SafeProjectPath = Readonly<{
 
 const WINDOWS_DRIVE_PATTERN = /^[a-z]:/i;
 const WINDOWS_DEVICE_NAME_PATTERN =
-  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+  /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i;
 
 function unsafePath(message: string): FontshareError {
   return new FontshareError("UNSAFE_PATH", message);

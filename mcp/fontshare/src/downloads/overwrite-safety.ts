@@ -85,6 +85,49 @@ function sameInode(left: Stats, right: Stats): boolean {
   );
 }
 
+function platformPathsEqual(
+  implementation: typeof path.posix | typeof path.win32,
+  left: string,
+  right: string,
+): boolean {
+  const normalizedLeft = implementation.normalize(left);
+  const normalizedRight = implementation.normalize(right);
+  return implementation === path.win32
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+async function pathsAliasSameDirectoryEntry(
+  implementation: typeof path.posix | typeof path.win32,
+  stagedPath: string,
+  destinationPath: string,
+  stageIdentity: Stats,
+): Promise<boolean> {
+  try {
+    const destinationIdentity = await lstat(destinationPath);
+    if (!sameInode(stageIdentity, destinationIdentity)) {
+      return false;
+    }
+    const [canonicalStage, canonicalDestination] = await Promise.all([
+      realpath(stagedPath),
+      realpath(destinationPath),
+    ]);
+    return platformPathsEqual(
+      implementation,
+      canonicalStage,
+      canonicalDestination,
+    );
+  } catch (error) {
+    if (isMissing(error)) {
+      return false;
+    }
+    throw safetyError(
+      "UNSAFE_PATH",
+      "The stage and destination identity could not be safely compared.",
+    );
+  }
+}
+
 async function hashOpenRegularFile(
   handle: Awaited<ReturnType<typeof open>>,
   before: Stats,
@@ -442,8 +485,12 @@ export async function atomicPlaceNoReplace(
   if (
     !implementation.isAbsolute(stagedPath) ||
     implementation.resolve(stagedPath) !== stagedPath ||
-    implementation.dirname(stagedPath) !== initialParent.parent ||
-    stagedPath === destinationPath
+    !platformPathsEqual(
+      implementation,
+      implementation.dirname(stagedPath),
+      initialParent.parent,
+    ) ||
+    platformPathsEqual(implementation, stagedPath, destinationPath)
   ) {
     throw safetyError(
       "UNSAFE_PATH",
@@ -458,6 +505,19 @@ export async function atomicPlaceNoReplace(
     checkedBytes,
     initialParent.parentStat,
   );
+  if (
+    await pathsAliasSameDirectoryEntry(
+      implementation,
+      stagedPath,
+      destinationPath,
+      stageIdentity,
+    )
+  ) {
+    throw safetyError(
+      "UNSAFE_PATH",
+      "The stage and destination resolve to the same directory entry.",
+    );
+  }
 
   const finalParent = await validateExistingDestinationParent(
     projectRoot,

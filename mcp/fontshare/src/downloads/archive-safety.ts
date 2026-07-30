@@ -33,7 +33,7 @@ export const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = Object.freeze({
 
 const WINDOWS_DRIVE_PATTERN = /^[a-z]:/i;
 const WINDOWS_DEVICE_NAME_PATTERN =
-  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+  /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 
 function blocked(message: string): FontshareError {
   return new FontshareError("DOWNLOAD_BLOCKED", message);

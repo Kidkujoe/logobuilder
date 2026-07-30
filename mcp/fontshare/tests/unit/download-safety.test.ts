@@ -131,6 +131,44 @@ function webFont(
   return bytes;
 }
 
+type Woff2EntryFixture = Readonly<{
+  tagIndex?: number;
+  customTag?: string;
+  transformVersion: number;
+  originalLength?: number;
+  transformedLength?: number;
+}>;
+
+function woff2Container(entries: readonly Woff2EntryFixture[]): Uint8Array {
+  const directory: number[] = [];
+  let totalSfntSize = 12 + entries.length * 16;
+  for (const entry of entries) {
+    const tagIndex = entry.tagIndex ?? 0x3f;
+    directory.push((entry.transformVersion << 6) | tagIndex);
+    if (tagIndex === 0x3f) {
+      const customTag = entry.customTag ?? "cust";
+      directory.push(...new TextEncoder().encode(customTag));
+    }
+    const originalLength = entry.originalLength ?? 1;
+    directory.push(originalLength);
+    totalSfntSize += Math.ceil(originalLength / 4) * 4;
+    if (entry.transformedLength !== undefined) {
+      directory.push(entry.transformedLength);
+    }
+  }
+
+  const bytes = new Uint8Array(48 + directory.length + 1);
+  bytes.set(new TextEncoder().encode("wOF2"));
+  const header = new DataView(bytes.buffer);
+  header.setUint32(8, bytes.byteLength);
+  header.setUint16(12, entries.length);
+  header.setUint32(16, totalSfntSize);
+  header.setUint32(20, 1);
+  bytes.set(directory, 48);
+  bytes[bytes.byteLength - 1] = 1;
+  return bytes;
+}
+
 describe("resolveInsideProject", () => {
   it("returns a stable error for malformed runtime path input", async () => {
     await expect(
@@ -255,6 +293,10 @@ describe("resolveInsideProject", () => {
     String.raw`fonts\PRN.log`,
     String.raw`fonts\COM1.ttf`,
     String.raw`fonts\LPT9`,
+    String.raw`COM¹`,
+    String.raw`com².ttf`,
+    String.raw`fonts\LPT³.log`,
+    String.raw`fonts\com¹ `,
     String.raw`fonts\safe.ttf.`,
     String.raw`fonts\safe.ttf `,
     "fonts/CON.ttf",
@@ -595,6 +637,78 @@ describe("font binary validation", () => {
     },
   );
 
+  it("rejects a WOFF2 table duplicated through known and custom tag encodings", () => {
+    const bytes = woff2Container([
+      { tagIndex: 0, transformVersion: 0 },
+      { customTag: "cmap", transformVersion: 0 },
+    ]);
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it.each([
+    [10, 1],
+    [10, 2],
+    [11, 1],
+    [11, 2],
+    [3, 2],
+    [3, 3],
+  ] as const)(
+    "rejects reserved WOFF2 transform for tag index %i at version %i",
+    (tagIndex, transformVersion) => {
+      const bytes = woff2Container([
+        {
+          tagIndex,
+          transformVersion,
+          ...(tagIndex === 3 ? { transformedLength: 1 } : {}),
+        },
+      ]);
+      expect(() => detectFontFormat(bytes)).toThrow(
+        expectCode("UNSUPPORTED_FONT_FORMAT"),
+      );
+    },
+  );
+
+  it.each([
+    [
+      "transformed glyf/loca pair",
+      [
+        {
+          tagIndex: 10,
+          transformVersion: 0,
+          transformedLength: 1,
+        },
+        {
+          tagIndex: 11,
+          transformVersion: 0,
+          transformedLength: 0,
+        },
+      ],
+    ],
+    [
+      "null-transform glyf/loca pair",
+      [
+        { tagIndex: 10, transformVersion: 3 },
+        { tagIndex: 11, transformVersion: 3 },
+      ],
+    ],
+    [
+      "transformed hmtx table",
+      [
+        { tagIndex: 10, transformVersion: 3 },
+        { tagIndex: 11, transformVersion: 3 },
+        {
+          tagIndex: 3,
+          transformVersion: 1,
+          transformedLength: 1,
+        },
+      ],
+    ],
+  ] as const)("accepts a valid WOFF2 %s", (_name, entries) => {
+    expect(detectFontFormat(woff2Container(entries))).toBe("woff2");
+  });
+
   it.each([
     ["wOFF", 44, 32],
     ["wOF2", 48, 36],
@@ -660,6 +774,10 @@ describe("archive manifest validation", () => {
     "fonts/./unsafe.ttf",
     "fonts/unsafe.ttf:stream",
     "fonts/CON.ttf",
+    "fonts/COM¹.ttf",
+    "fonts/com².log",
+    "fonts/LPT³",
+    "fonts/lpt¹ ",
   ])("rejects an unsafe archive name %j", (name) => {
     expect(() => validateArchiveManifest([file(name)])).toThrow(
       expectCode("DOWNLOAD_BLOCKED"),
@@ -843,6 +961,54 @@ describe("no-overwrite checks", () => {
 });
 
 describe("atomicPlaceNoReplace", () => {
+  it.runIf(process.platform === "win32")(
+    "rejects a Windows case alias without unlinking the staged destination",
+    async () => {
+      const project = await temporaryDirectory();
+      const parent = path.join(project, "fonts");
+      const stagedPath = path.join(parent, "Case.stage");
+      const destinationPath = path.join(parent, "case.STAGE");
+      const bytes = new TextEncoder().encode("font");
+      await mkdir(parent);
+      await writeFile(stagedPath, bytes);
+
+      await expect(
+        atomicPlaceNoReplace({
+          projectRoot: project,
+          stagedPath,
+          destinationPath,
+          expectedHash: sha256(bytes),
+        }),
+      ).rejects.toEqual(expectCode("UNSAFE_PATH"));
+      await expect(access(stagedPath)).resolves.toBeUndefined();
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "compares a Windows destination parent case-insensitively",
+    async () => {
+      const project = await temporaryDirectory();
+      const parent = path.join(project, "Fonts");
+      const stagedPath = path.join(parent.toUpperCase(), ".safe.stage");
+      const destinationPath = path.join(parent, "safe.ttf");
+      const bytes = new TextEncoder().encode("font");
+      await mkdir(parent);
+      await writeFile(stagedPath, bytes);
+
+      await expect(
+        atomicPlaceNoReplace({
+          projectRoot: project,
+          stagedPath,
+          destinationPath,
+          expectedHash: sha256(bytes),
+        }),
+      ).resolves.toBe("placed");
+      await expect(readFile(destinationPath)).resolves.toEqual(
+        Buffer.from(bytes),
+      );
+    },
+  );
+
   it("atomically places a validated staged file without overwriting", async () => {
     const project = await temporaryDirectory();
     const parent = path.join(project, "fonts");
