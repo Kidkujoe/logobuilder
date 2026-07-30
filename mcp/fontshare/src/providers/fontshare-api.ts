@@ -30,9 +30,45 @@ const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const upstreamSlugPattern = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
 const cdnStyleFilePattern =
   /^\/\/cdn\.fontshare\.com\/wf\/[A-Z0-9]+\/[A-Z0-9]+\/[A-Z0-9]+$/i;
+const MAX_LANGUAGES_FIELD_LENGTH = 20_000;
 
 const nonBlank = z.string().trim().min(1);
 const uuid = z.string().uuid();
+const presentationText = (maximum: number) => z.string().max(maximum);
+
+const upstreamPresentationLinkSchema = z
+  .object({
+    name: presentationText(200),
+    url: presentationText(2_048).nullable(),
+  })
+  .strip();
+
+const upstreamDesignerSchema = z
+  .object({
+    bio: presentationText(100_000),
+    links: z.array(upstreamPresentationLinkSchema).max(100),
+    name: nonBlank,
+  })
+  .strip();
+
+const upstreamFontTagSchema = z
+  .object({
+    name: nonBlank,
+  })
+  .strip();
+
+const upstreamStylePropertiesSchema = z
+  .object({
+    ascending_leading: z.number().finite().nullable().optional(),
+    body_height: z.number().finite().nullable().optional(),
+    cap_height: z.number().finite().nullable().optional(),
+    descending_leading: z.number().finite().nullable().optional(),
+    max_char_width: z.number().finite().nullable().optional(),
+    x_height: z.number().finite().nullable().optional(),
+    y_max: z.number().finite().nullable().optional(),
+    y_min: z.number().finite().nullable().optional(),
+  })
+  .strip();
 
 const upstreamAxisSchema = z
   .object({
@@ -42,7 +78,7 @@ const upstreamAxisSchema = z
     range_left: z.number().finite(),
     range_right: z.number().finite(),
   })
-  .strip()
+  .strict()
   .superRefine((axis, context) => {
     if (
       axis.range_left > axis.range_default ||
@@ -62,16 +98,17 @@ const upstreamFeatureSchema = z
     on_by_default: z.boolean(),
     tag: z.string().regex(/^[A-Za-z0-9]{4}$/),
   })
-  .strip();
+  .strict();
 
 const upstreamWeightSchema = z
   .object({
     label: nonBlank,
     name: nonBlank,
+    native_name: presentationText(500).nullable().optional(),
     number: z.number().int().min(1).max(1000),
     weight: z.number().int().min(0).max(1000),
   })
-  .strip();
+  .strict();
 
 const upstreamStyleSchema = z
   .object({
@@ -80,31 +117,52 @@ const upstreamStyleSchema = z
     id: uuid,
     is_italic: z.boolean(),
     is_variable: z.boolean(),
+    properties: upstreamStylePropertiesSchema.optional(),
     weight: upstreamWeightSchema,
   })
-  .strip();
+  .strict();
 
 const upstreamPublisherSchema = z
   .object({
     id: uuid,
     name: nonBlank,
+    bio: presentationText(100_000).optional(),
+    email: presentationText(500).nullable().optional(),
+    links: z.array(upstreamPresentationLinkSchema).max(100).optional(),
   })
-  .strip();
+  .strict();
 
 const upstreamFontSchema = z
   .object({
     axes: z.array(upstreamAxisSchema),
     category: nonBlank,
+    designers: z.array(upstreamDesignerSchema).max(100).optional(),
+    display_publisher_as_designer: z.boolean().optional(),
     features: z.array(upstreamFeatureSchema),
+    font_tags: z.array(upstreamFontTagSchema).max(100).optional(),
     id: uuid,
+    inserted_at: z.string().datetime({ offset: true }).optional(),
+    is_hot: z.boolean().optional(),
+    is_new: z.boolean().optional(),
+    is_shortlisted: z.boolean().nullable().optional(),
+    is_top: z.boolean().optional(),
+    languages: z.string().max(MAX_LANGUAGES_FIELD_LENGTH).nullable(),
     license_type: z.enum(["itf_ffl", "sil_ofl"]),
     name: nonBlank,
+    native_name: presentationText(500).nullable().optional(),
     publisher: upstreamPublisherSchema.nullable(),
+    related_families: z.null().optional(),
     script: nonBlank.nullable(),
+    show_latin_metrics: z.boolean().optional(),
     slug: z.string().regex(upstreamSlugPattern),
+    story: presentationText(100_000).optional(),
     styles: z.array(upstreamStyleSchema),
+    trials_enabled: z.boolean().nullable().optional(),
+    version: presentationText(100).optional(),
+    views: z.number().int().nonnegative().optional(),
+    views_recent: z.number().int().nonnegative().optional(),
   })
-  .strip();
+  .strict();
 
 const upstreamListSchema = z
   .object({
@@ -198,7 +256,10 @@ class NonRetryableResponseError extends Error {
 }
 
 export type ProviderClock = () => Date;
-export type ProviderSleep = (milliseconds: number) => Promise<void>;
+export type ProviderSleep = (
+  milliseconds: number,
+  signal: AbortSignal,
+) => Promise<void>;
 
 export type FontshareApiProviderDependencies = Readonly<{
   fetch: typeof fetch;
@@ -221,6 +282,28 @@ function canonicalSlug(value: string): string {
     throw new TypeError("Family slug must already be canonical");
   }
   return value;
+}
+
+function abortAwareSleep(
+  milliseconds: number,
+  signal: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("Provider sleep aborted", "AbortError"));
+      return;
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Provider sleep aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function boundedInteger(
@@ -286,6 +369,21 @@ function normalizedWeights(font: UpstreamFont): number[] | undefined {
   return values.length === 0 ? undefined : values;
 }
 
+function normalizedLanguages(font: UpstreamFont): string[] | undefined {
+  if (font.languages === null) {
+    return undefined;
+  }
+  const languages = [
+    ...new Set(
+      font.languages
+        .split(",")
+        .map((language) => language.trim())
+        .filter((language) => language.length > 0),
+    ),
+  ];
+  return languages.length === 0 ? undefined : languages;
+}
+
 function normalizedStyles(font: UpstreamFont): FontStyle[] {
   const axes = variableAxes(font);
   return font.styles.map((style) => {
@@ -306,6 +404,7 @@ function normalizeSummary(
   retrievedAt: string,
 ): FontSummary {
   const axes = variableAxes(font);
+  const languages = normalizedLanguages(font);
   const weights = normalizedWeights(font);
   return FontSummarySchema.parse({
     id: font.id,
@@ -316,6 +415,7 @@ function normalizeSummary(
     ...(weights === undefined ? {} : { weights }),
     ...(axes === undefined ? {} : { variableAxes: axes }),
     ...(font.script === null ? {} : { scripts: [font.script] }),
+    ...(languages === undefined ? {} : { languages }),
     styleCount: font.styles.length,
     license: licenseEvidence(font.license_type, retrievedAt),
     provider: "api",
@@ -328,6 +428,7 @@ function normalizeFamily(
   retrievedAt: string,
 ): FontFamily {
   const axes = variableAxes(font);
+  const languages = normalizedLanguages(font);
   const weights = normalizedWeights(font);
   const features = font.features.map((feature) => feature.tag);
   return FontFamilySchema.parse({
@@ -340,6 +441,7 @@ function normalizeFamily(
     ...(weights === undefined ? {} : { weights }),
     ...(axes === undefined ? {} : { variableAxes: axes }),
     ...(font.script === null ? {} : { scripts: [font.script] }),
+    ...(languages === undefined ? {} : { languages }),
     ...(features.length === 0 ? {} : { features }),
     license: licenseEvidence(font.license_type, retrievedAt),
     provider: "api",
@@ -387,10 +489,7 @@ export class FontshareApiProvider {
     this.#fetch = dependencies.fetch;
     this.#clock = dependencies.clock;
     this.#sleep =
-      dependencies.sleep ??
-      (async (milliseconds) => {
-        await new Promise((resolve) => setTimeout(resolve, milliseconds));
-      });
+      dependencies.sleep ?? abortAwareSleep;
     this.#jitter =
       dependencies.jitter ?? (() => Math.floor(Math.random() * 50));
     this.#state = dependencies.state ?? defaultState;
@@ -624,7 +723,18 @@ export class FontshareApiProvider {
             50,
             Math.max(0, Math.floor(this.#jitter())),
           );
-          await this.#sleep(retryAfter ?? 100 * 2 ** attempt + jitter);
+          try {
+            await this.#sleep(
+              retryAfter ?? 100 * 2 ** attempt + jitter,
+              controller.signal,
+            );
+          } catch {
+            throw new FontshareError(
+              "PROVIDER_UNAVAILABLE",
+              "Fontshare API retry wait failed within its bounded deadline.",
+              { provider: "api", retryable: true },
+            );
+          }
           if (controller.signal.aborted) {
             throw new FontshareError(
               "PROVIDER_UNAVAILABLE",

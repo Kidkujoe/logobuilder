@@ -132,6 +132,34 @@ describe("CatalogueService explicit provider matrix", () => {
     });
   });
 
+  it("preserves complete API absence when an unknown family returns the live generic SPA shell", async () => {
+    const list = (await fixtureJson("api-list.json")) as {
+      count: number;
+      count_total: number;
+      fonts: Array<{ slug: string }>;
+    };
+    list.fonts = list.fonts.filter((font) => font.slug !== "satoshi");
+    list.count = list.fonts.length;
+    list.count_total = list.fonts.length;
+    const siteUrl = "https://www.fontshare.com/fonts/satoshi";
+    const service = catalogue(
+      async (input) => jsonAt(String(input), list),
+      async () =>
+        responseAt(siteUrl, await fixture("family-page.html"), {
+          headers: { "content-type": "text/html" },
+        }),
+    );
+
+    await expect(service.getFamily("satoshi")).rejects.toMatchObject({
+      code: "FAMILY_NOT_FOUND",
+      details: {
+        familyId: "satoshi",
+        provider: "api",
+        retryable: false,
+      },
+    });
+  });
+
   it("preserves API schema drift when official site establishes only absence", async () => {
     const service = catalogue(
       async (input) => jsonAt(String(input), { renamed: true }),

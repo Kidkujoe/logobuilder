@@ -71,7 +71,7 @@ function apiProvider(
   fetchImpl: typeof fetch,
   options: {
     state?: ReturnType<typeof createFontshareApiProviderState>;
-    sleep?: (milliseconds: number) => Promise<void>;
+    sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
     jitter?: () => number;
   } = {},
 ): FontshareApiProvider {
@@ -126,7 +126,7 @@ describe("FontshareApiProvider observed contracts", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
-  it("strips unknown nested presentation decoration without opening the circuit", async () => {
+  it("accepts observed presentation fields and strips only nested presentation decoration", async () => {
     const payload = (await parsedFixture("api-list.json")) as {
       fonts: Array<Record<string, unknown>>;
     };
@@ -134,8 +134,41 @@ describe("FontshareApiProvider observed contracts", () => {
       publisher: Record<string, unknown>;
       styles: Array<Record<string, unknown>>;
     };
-    first.publisher.card_color = "private-decoration";
-    first.styles[0]!.preview = { text: "private-decoration" };
+    Object.assign(first, {
+      designers: [
+        {
+          bio: "Observed designer biography",
+          links: [{ name: "Website", url: "https://example.test" }],
+          name: "Observed Designer",
+          card_color: "private-decoration",
+        },
+      ],
+      display_publisher_as_designer: false,
+      font_tags: [{ name: "Branding", card_color: "private-decoration" }],
+      inserted_at: "2021-03-12T20:49:05Z",
+      is_hot: false,
+      is_new: false,
+      is_shortlisted: null,
+      is_top: true,
+      native_name: null,
+      related_families: null,
+      show_latin_metrics: true,
+      story: "Observed presentation story",
+      trials_enabled: true,
+      version: "1.0",
+      views: 100,
+      views_recent: 10,
+    });
+    Object.assign(first.publisher, {
+      bio: "Observed publisher biography",
+      email: null,
+      links: [{ name: "Website", url: "http://example.test" }],
+    });
+    first.styles[0]!.properties = {
+      cap_height: 710,
+      layout_card_color: "private-decoration",
+    };
+    (first.styles[0]!.weight as Record<string, unknown>).native_name = null;
     const fetchImpl = vi.fn<typeof fetch>(async (input) =>
       jsonAt(String(input), payload),
     );
@@ -147,6 +180,77 @@ describe("FontshareApiProvider observed contracts", () => {
     expect(JSON.stringify(result)).not.toContain("private-decoration");
     await expect(provider.search("satoshi")).resolves.toMatchObject({ total: 1 });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["license", "download_url", "slug_policy"])(
+    "rejects unknown top-level core field %s and opens the circuit",
+    async (field) => {
+      const payload = (await parsedFixture("api-list.json")) as {
+        fonts: Array<Record<string, unknown>>;
+      };
+      payload.fonts[0]![field] =
+        field === "download_url"
+          ? "https://example.test/private-font"
+          : "private-core-evidence";
+      const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+        jsonAt(String(input), payload),
+      );
+      const provider = apiProvider(fetchImpl);
+
+      await expect(provider.search("satoshi")).rejects.toMatchObject({
+        code: "PROVIDER_SCHEMA_CHANGED",
+        details: { provider: "api", retryable: false },
+      });
+      await expect(provider.search("satoshi")).rejects.toMatchObject({
+        code: "PROVIDER_SCHEMA_CHANGED",
+      });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("normalizes a bounded comma-separated language list to unique trimmed values", async () => {
+    const list = (await parsedFixture("api-list.json")) as {
+      fonts: Array<Record<string, unknown>>;
+    };
+    const detail = (await parsedFixture("api-detail.json")) as {
+      font: Record<string, unknown>;
+    };
+    const observedLanguages =
+      " Afar, Afrikaans, Albanian, English, French, English , Vietnamese ";
+    list.fonts[0]!.languages = observedLanguages;
+    detail.font.languages = observedLanguages;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      return url === `${API_ORIGIN}/v2/fonts`
+        ? jsonAt(url, list)
+        : jsonAt(url, detail);
+    });
+    const provider = apiProvider(fetchImpl);
+
+    await expect(provider.search("satoshi")).resolves.toMatchObject({
+      families: [
+        {
+          languages: [
+            "Afar",
+            "Afrikaans",
+            "Albanian",
+            "English",
+            "French",
+            "Vietnamese",
+          ],
+        },
+      ],
+    });
+    await expect(provider.getFamily("satoshi")).resolves.toMatchObject({
+      languages: [
+        "Afar",
+        "Afrikaans",
+        "Albanian",
+        "English",
+        "French",
+        "Vietnamese",
+      ],
+    });
   });
 
   it("rejects a partial catalogue page instead of filtering incomplete data", async () => {
@@ -408,6 +512,45 @@ describe("FontshareApiProvider transport and circuit", () => {
     await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS);
     await rejection;
     expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("aborts an injected retry sleeper at the shared operation deadline", async () => {
+    vi.useFakeTimers();
+    const url = `${API_ORIGIN}/v2/fonts`;
+    let sleeperSignal: AbortSignal | undefined;
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      responseAt(url, "rate limited", {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": "999",
+        },
+      }),
+    );
+    const provider = apiProvider(fetchImpl, {
+      sleep: async (_milliseconds, signal) => {
+        sleeperSignal = signal;
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () =>
+              reject(
+                new DOMException("private sleeper cancellation", "AbortError"),
+              ),
+            { once: true },
+          );
+        });
+      },
+    });
+    const rejection = expect(provider.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: "api", retryable: true },
+    });
+
+    await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS);
+    await rejection;
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(sleeperSignal?.aborted).toBe(true);
   });
 
   it("prevents a concurrent valid response from publishing after schema drift", async () => {
@@ -679,6 +822,31 @@ describe("OfficialSiteProvider manual redirects and evidence", () => {
     });
     expect(oversized.cancelled).toHaveBeenCalledOnce();
     expect(wrongType.cancelled).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["network TypeError", new TypeError("private DNS failure")],
+    [
+      "AbortError",
+      new DOMException("private socket cancellation", "AbortError"),
+    ],
+  ])("redacts %s fetch failures as retryable unavailability", async (_label, failure) => {
+    const provider = new OfficialSiteProvider({
+      fetch: async () => {
+        throw failure;
+      },
+      clock,
+    });
+
+    const error = await provider.getFamilyEvidence("satoshi").catch(
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: "official-site", retryable: true },
+    });
+    expect(String((error as Error).message)).not.toContain("private");
   });
 
   it.each(["Satoshi", "satoshi?", "satoshi#"])(

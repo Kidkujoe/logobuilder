@@ -202,7 +202,10 @@ export class OfficialSiteProvider {
         {
           provider: "official-site",
           retryable:
-            controller.signal.aborted || error instanceof ResponseReadError,
+            controller.signal.aborted ||
+            error instanceof ResponseReadError ||
+            error instanceof TypeError ||
+            (error instanceof DOMException && error.name === "AbortError"),
         },
       );
     } finally {

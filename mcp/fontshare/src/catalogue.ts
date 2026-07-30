@@ -81,6 +81,10 @@ function disagreementWarning(): ProviderWarning {
   };
 }
 
+function hasPositiveFamilyIdentity(evidence: OfficialFamilyEvidence): boolean {
+  return evidence.familyName !== undefined;
+}
+
 export class CatalogueService {
   readonly #api: FontshareApiProvider;
   readonly #officialSite: OfficialSiteProvider;
@@ -135,10 +139,16 @@ export class CatalogueService {
 
       try {
         const evidence = await this.#officialSite.getFamilyEvidence(slug);
+        if (
+          apiError.code === "FAMILY_NOT_FOUND" &&
+          !hasPositiveFamilyIdentity(evidence)
+        ) {
+          throw apiError;
+        }
         const warnings = [apiWarning(apiError)];
         if (
           apiError.code === "FAMILY_NOT_FOUND" &&
-          evidence.familyName !== undefined
+          hasPositiveFamilyIdentity(evidence)
         ) {
           warnings.push(disagreementWarning());
         }
@@ -148,6 +158,9 @@ export class CatalogueService {
           warnings,
         };
       } catch (siteError) {
+        if (siteError === apiError) {
+          throw apiError;
+        }
         if (!isFallbackError(siteError)) {
           throw siteError;
         }

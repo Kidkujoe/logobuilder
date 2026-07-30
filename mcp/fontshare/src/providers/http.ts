@@ -72,5 +72,6 @@ export async function readBoundedText(
         // Preserve the size/read error that caused cancellation.
       }
     }
+    reader.releaseLock();
   }
 }
