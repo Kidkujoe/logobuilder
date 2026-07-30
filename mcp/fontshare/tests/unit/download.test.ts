@@ -21,11 +21,24 @@ import {
 } from "../../src/downloads/download.js";
 import { atomicPlaceNoReplace } from "../../src/downloads/overwrite-safety.js";
 import { FontshareError } from "../../src/errors.js";
-import { SIL_OFL_1_1_TEXT } from "../../src/licensing/ofl-1.1.js";
+import {
+  SIL_OFL_1_1_BODY,
+  SIL_OFL_1_1_TEXT,
+} from "../../src/licensing/ofl-1.1.js";
 import type { FontFamily } from "../../src/schemas.js";
 
 const temporaryDirectories: string[] = [];
 const OFL_NOTICE_TEXT = SIL_OFL_1_1_TEXT;
+const REAL_HOLDER_OFL_NOTICE = [
+  "Copyright (c) 2017 The Satoshi Project Authors (https://example.test/satoshi),",
+  'with Reserved Font Name "Satoshi".',
+  "",
+  "This Font Software is licensed under the SIL Open Font License, Version 1.1.",
+  "This license is copied below, and is also available with a FAQ at:",
+  "https://openfontlicense.org",
+  "",
+  SIL_OFL_1_1_BODY,
+].join("\n");
 
 async function projectDirectory(): Promise<string> {
   const parent = await mkdtemp(path.join(tmpdir(), "fontshare-download-"));
@@ -2873,9 +2886,115 @@ describe("font packaging policy", () => {
     ).toBe(false);
   });
 
+  it("accepts the official OFL placeholder document", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "poppins",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [{ sourceName: "OFL.txt", text: OFL_NOTICE_TEXT }],
+      }).includeBinaries,
+    ).toBe(true);
+  });
+
+  it("accepts an exact OFL document with a real holder and reserved name", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          { sourceName: "OFL.txt", text: REAL_HOLDER_OFL_NOTICE },
+        ],
+      }).includeBinaries,
+    ).toBe(true);
+  });
+
+  it("normalizes OFL Unicode, line endings, and trailing whitespace", () => {
+    const portableDocument =
+      `\uFEFF${REAL_HOLDER_OFL_NOTICE.replace(
+        "Satoshi",
+        "Ｓａｔｏｓｈｉ",
+      ).replace(/\n/g, " \t\r\n")}\r\n\r\n`;
+
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          { sourceName: "OFL.txt", text: portableDocument },
+        ],
+      }).includeBinaries,
+    ).toBe(true);
+  });
+
+  it("rejects the canonical OFL body when its required preface is missing", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [{ sourceName: "OFL.txt", text: SIL_OFL_1_1_BODY }],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+
+  it("rejects an additional license condition in the OFL preface", () => {
+    const withExtraCondition = REAL_HOLDER_OFL_NOTICE.replace(
+      "\n\nThis Font Software is licensed",
+      "\n\nUse is also restricted to non-commercial projects.\n\nThis Font Software is licensed",
+    );
+
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          { sourceName: "OFL.txt", text: withExtraCondition },
+        ],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+
+  it("rejects an OFL document with a missing canonical body line", () => {
+    const withMissingLine = REAL_HOLDER_OFL_NOTICE.replace(
+      "This license becomes null and void if any of the above conditions are\nnot met.",
+      "This license becomes null and void if any of the above conditions are",
+    );
+
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [{ sourceName: "OFL.txt", text: withMissingLine }],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+
   it("rejects a long partial OFL assembled from only selected canonical clauses", () => {
     const partial = OFL_NOTICE_TEXT.replace(
-      /The OFL allows the licensed fonts.*?their derivatives[.]/,
+      /The OFL allows the licensed fonts[\s\S]*?their derivatives[.]/,
       "This omitted preamble paragraph is replaced by filler. ".repeat(
         30,
       ),
@@ -2895,7 +3014,7 @@ describe("font packaging policy", () => {
     ).toBe(false);
   });
 
-  it("rejects an OFL document with additional substituted terms", () => {
+  it("rejects an OFL document with additional conflicting terms", () => {
     expect(
       fontPackagingPolicy({
         familyId: "satoshi",
@@ -2907,7 +3026,28 @@ describe("font packaging policy", () => {
         notices: [
           {
             sourceName: "OFL.txt",
-            text: `${OFL_NOTICE_TEXT}\nAdditional substituted terms apply.`,
+            text:
+              `${OFL_NOTICE_TEXT}\nAdditional terms: the font may be relicensed.`,
+          },
+        ],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+
+  it("rejects conflicting terms prepended before an otherwise canonical OFL body", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "poppins",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          {
+            sourceName: "OFL.txt",
+            text:
+              `Additional terms: the font may be relicensed.\n${OFL_NOTICE_TEXT}`,
           },
         ],
       }).includeBinaries,
