@@ -451,7 +451,6 @@ function assertSelectedStyleSemantics(
   style: FontStyle,
   familyName: string,
   familyAxes: FontFamily["variableAxes"],
-  familyFeatures: FontFamily["features"],
 ): void {
   const expectedStyle = expectedSemanticStyle(style);
   const familyToken = comparisonToken(familyName);
@@ -604,13 +603,10 @@ function assertSelectedStyleSemantics(
       );
     }
   }
-  const declaredFeatures = new Set([
-    ...(familyFeatures ?? []),
-    ...(style.features ?? []),
-  ]);
   if (
-    [...declaredFeatures].some(
-      (feature) => !semantics.features.includes(feature),
+    style.features !== undefined &&
+    !style.features.every((feature) =>
+      semantics.features.includes(feature),
     )
   ) {
     throw blocked(
@@ -838,9 +834,6 @@ async function fetchArchive(
     try {
       response = await dependencies.fetch(current, {
         method: "GET",
-        headers: {
-          accept: "application/zip, application/octet-stream",
-        },
         redirect: "manual",
         signal,
       });
@@ -1008,8 +1001,8 @@ async function extractArchive(
 function isNoticeName(name: string): boolean {
   const basename = path.posix.basename(name);
   return (
-    (/^(?:ofl|license|licence|notice)$/i.test(basename) ||
-      /^(?:ofl|license|licence|notice)(?:[-_ ].*)?\.(?:txt|md)$/i.test(
+    (/^(?:ffl|ofl|license|licence|notice)$/i.test(basename) ||
+      /^(?:ffl|ofl|license|licence|notice)(?:[-_ ].*)?\.(?:txt|md)$/i.test(
         basename,
       )) &&
     !basename.includes("\0")
@@ -1051,6 +1044,11 @@ function isDiscardedAncillary(
     .map((segment) => segment.toLowerCase());
   const webLocation =
     directories.includes("web") || directories.includes("webfonts");
+  const familyRootReadme =
+    segments.length === 2 &&
+    [family, `${family}complete`].includes(
+      comparisonToken(segments[0]!),
+    );
   const knownStyleIdentity = familyStyles.some(
     (style) => stem === `${family}${expectedSemanticStyle(style)}`,
   );
@@ -1072,6 +1070,7 @@ function isDiscardedAncillary(
     return true;
   }
   return (
+    (segments.length === 1 || familyRootReadme || webLocation) &&
     /^readme(?:[-_ ].*)?\.(?:txt|md)$/i.test(basename) &&
     file.bytes.byteLength <= MAX_NOTICE_BYTES
   );
@@ -1096,7 +1095,6 @@ function classifyExtractedFiles(
   familyName: string,
   familyStyles: readonly FontStyle[],
   familyAxes: FontFamily["variableAxes"],
-  familyFeatures: FontFamily["features"],
 ): Readonly<{
   selected: SelectedFont[];
   notices: LicenseMetadata["notices"];
@@ -1142,7 +1140,6 @@ function classifyExtractedFiles(
           style,
           familyName,
           familyAxes,
-          familyFeatures,
         );
         const outputName = path.posix.basename(file.archiveName);
         const candidate: SelectedFont = {
@@ -1152,20 +1149,11 @@ function classifyExtractedFiles(
           styleId: style.id,
         };
         const duplicateIndex = selected.findIndex(
-          (current) => current.styleId === candidate.styleId,
+          (current) =>
+            current.outputName.normalize("NFC").toLowerCase() ===
+            outputName.normalize("NFC").toLowerCase(),
         );
         if (duplicateIndex === -1) {
-          if (
-            selected.some(
-              (current) =>
-                current.outputName.normalize("NFC").toLowerCase() ===
-                outputName.normalize("NFC").toLowerCase(),
-            )
-          ) {
-            throw blocked(
-              "Different selected styles collided at one output name.",
-            );
-          }
           selected.push(candidate);
         } else {
           const duplicate = selected[duplicateIndex]!;
@@ -1683,7 +1671,6 @@ export async function downloadFont(
       verified.family.name,
       verified.family.styles,
       verified.family.variableAxes,
-      verified.family.features,
     );
     const relativeDestination =
       verified.destination ??

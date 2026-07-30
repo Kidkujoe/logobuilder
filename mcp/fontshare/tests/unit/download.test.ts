@@ -791,17 +791,16 @@ describe("font semantic validation", () => {
 });
 
 describe("downloadFont extraction and placement", () => {
-  it("negotiates every supported official archive response type", async () => {
+  it("omits a narrow Accept header that the official archive endpoint rejects", async () => {
     const projectRoot = await projectDirectory();
     let observedAccept: string | null = null;
     const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
       observedAccept = new Headers(init?.headers).get("accept");
-      return observedAccept !==
-        "application/zip, application/octet-stream"
-        ? archiveResponse(new Uint8Array(), undefined, { status: 406 })
-        : archiveResponse(regularArchive(), undefined, {
+      return observedAccept === null
+        ? archiveResponse(regularArchive(), undefined, {
             headers: { "content-type": "application/octet-stream" },
-          });
+          })
+        : archiveResponse(new Uint8Array(), undefined, { status: 406 });
     });
 
     await expect(
@@ -819,9 +818,7 @@ describe("downloadFont extraction and placement", () => {
         },
       ),
     ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
-    expect(observedAccept).toBe(
-      "application/zip, application/octet-stream",
-    );
+    expect(observedAccept).toBeNull();
   });
 
   it("downloads a selected style, persists complete metadata, and records an OFL notice", async () => {
@@ -921,6 +918,7 @@ describe("downloadFont extraction and placement", () => {
 
   it("persists an explicit ITF_FFL binary exclusion without fabricating license text", async () => {
     const projectRoot = await projectDirectory();
+    const bundledFfl = "Redacted Fontshare Free Font License text.";
     const itfFamily = family({
       license: {
         class: "ITF_FFL",
@@ -940,7 +938,15 @@ describe("downloadFont extraction and placement", () => {
         signal: new AbortController().signal,
       },
       {
-        fetch: async () => archiveResponse(regularArchive()),
+        fetch: async () =>
+          archiveResponse(
+            regularArchive(validTtf(), [
+              {
+                name: "Satoshi_Complete/License/FFL.txt",
+                bytes: new TextEncoder().encode(bundledFfl),
+              },
+            ]),
+          ),
         clock: () => new Date("2026-07-30T09:00:00.000Z"),
       },
     );
@@ -956,6 +962,9 @@ describe("downloadFont extraction and placement", () => {
         class: "ITF_FFL",
         redistributable: false,
         exclusionPolicy: "exclude-font-binaries",
+        notices: expect.arrayContaining([
+          { sourceName: "FFL.txt", text: bundledFfl },
+        ]),
       }),
     );
     expect(metadata).not.toHaveProperty("evidenceText");
@@ -1328,6 +1337,20 @@ describe("downloadFont extraction and placement", () => {
         bytes: new Uint8Array([0x4c, 0x50]),
       },
     },
+    {
+      label: "README outside a direct or web location",
+      entry: {
+        name: "Satoshi_Complete/docs/README.md",
+        bytes: new TextEncoder().encode("Untrusted nested documentation."),
+      },
+    },
+    {
+      label: "README under a different family root",
+      entry: {
+        name: "Other_Complete/README.md",
+        bytes: new TextEncoder().encode("Untrusted family documentation."),
+      },
+    },
   ])("blocks unsafe ancillary input: $label", async ({ entry }) => {
     const projectRoot = await projectDirectory();
 
@@ -1537,7 +1560,7 @@ describe("downloadFont extraction and placement", () => {
     ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
-  it("validates family-level OpenType feature evidence when declared", async () => {
+  it("treats family-level features as catalogue metadata, not per-style requirements", async () => {
     const projectRoot = await projectDirectory();
 
     await expect(
@@ -1554,7 +1577,7 @@ describe("downloadFont extraction and placement", () => {
           clock: () => new Date("2026-07-30T09:00:00.000Z"),
         },
       ),
-    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
   });
 
   it("accepts a selected legacy non-RIBBI font whose family name carries the style", async () => {
@@ -2150,7 +2173,7 @@ describe("downloadFont extraction and placement", () => {
     ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
-  it("groups selected duplicates by semantic style rather than output name", async () => {
+  it("keeps distinct declared formats for the same selected style", async () => {
     const projectRoot = await projectDirectory();
     const selectedFamily = family({
       styles: [
@@ -2161,35 +2184,38 @@ describe("downloadFont extraction and placement", () => {
       ],
     });
     const ttf = validTtf();
-    const conflictingWoff = validWoff(ttf);
+    const woff = validWoff(ttf);
 
-    await expect(
-      downloadFont(
-        {
-          family: selectedFamily,
-          styleIds: ["satoshi-regular"],
-          projectRoot,
-          licenseAcknowledgement: "OFL",
-          signal: new AbortController().signal,
-        },
-        {
-          fetch: async () =>
-            archiveResponse(
-              zip([
-                {
-                  name: "Fonts/Desktop/Satoshi-Regular.ttf",
-                  bytes: ttf,
-                },
-                {
-                  name: "Fonts/WEB/Satoshi-Regular.woff",
-                  bytes: conflictingWoff,
-                },
-              ]),
-            ),
-          clock: () => new Date("2026-07-30T09:00:00.000Z"),
-        },
-      ),
-    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    const result = await downloadFont(
+      {
+        family: selectedFamily,
+        styleIds: ["satoshi-regular"],
+        projectRoot,
+        licenseAcknowledgement: "OFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch: async () =>
+          archiveResponse(
+            zip([
+              {
+                name: "Fonts/Desktop/Satoshi-Regular.ttf",
+                bytes: ttf,
+              },
+              {
+                name: "Fonts/WEB/Satoshi-Regular.woff",
+                bytes: woff,
+              },
+            ]),
+          ),
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+      },
+    );
+
+    expect(result.files.map((file) => file.relativePath)).toEqual([
+      "Satoshi-Regular.ttf",
+      "Satoshi-Regular.woff",
+    ]);
   });
 
   it("never overwrites a different existing file", async () => {
