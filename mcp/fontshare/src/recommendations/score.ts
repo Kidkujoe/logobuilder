@@ -32,6 +32,16 @@ export interface FamilyComparison extends FontComparison {
   readonly licensingDifference: string;
 }
 
+export interface SharedPairingCoverage {
+  readonly scripts: string[];
+  readonly languages: string[];
+  readonly unresolvedFields: string[];
+}
+
+export interface RecommendedPairing extends FontPairing {
+  readonly sharedCoverage: SharedPairingCoverage;
+}
+
 const SCORE_WEIGHTS = {
   traitFit: 0.35,
   useCaseFit: 0.2,
@@ -93,7 +103,18 @@ function clampScore(value: number): number {
 }
 
 function normalize(value: string): string {
-  return value.trim().toLowerCase();
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function canonicalText(value: string): string {
+  return normalize(value)
+    .split(/([\s-]+)/)
+    .map((part) =>
+      /^[\s-]+$/.test(part)
+        ? part
+        : `${part.charAt(0).toUpperCase()}${part.slice(1)}`,
+    )
+    .join("");
 }
 
 function normalizedUnique(values: readonly string[] | undefined): string[] {
@@ -102,6 +123,10 @@ function normalizedUnique(values: readonly string[] | undefined): string[] {
       (values ?? []).map(normalize).filter((value) => value.length > 0),
     ),
   ];
+}
+
+function canonicalUnique(values: readonly string[] | undefined): string[] {
+  return normalizedUnique(values).map(canonicalText).sort(compareText);
 }
 
 function familySignals(family: FontSummary): string {
@@ -445,14 +470,66 @@ function pairingLicenseRisks(
   });
 }
 
+function pairingCoverage(
+  primary: FontSummary,
+  secondary: FontSummary,
+): { eligible: boolean; coverage: SharedPairingCoverage } {
+  const primaryScripts = normalizedUnique(primary.scripts);
+  const secondaryScripts = new Set(normalizedUnique(secondary.scripts));
+  const primaryLanguages = normalizedUnique(primary.languages);
+  const secondaryLanguages = new Set(normalizedUnique(secondary.languages));
+  const scripts = primaryScripts
+    .filter((script) => secondaryScripts.has(script))
+    .map(canonicalText)
+    .sort(compareText);
+  const languages = primaryLanguages
+    .filter((language) => secondaryLanguages.has(language))
+    .map(canonicalText)
+    .sort(compareText);
+  const unresolvedFields = [
+    ...(primaryScripts.length === 0 || secondaryScripts.size === 0
+      ? ["scripts"]
+      : []),
+    ...(primaryLanguages.length === 0 || secondaryLanguages.size === 0
+      ? ["languages"]
+      : []),
+  ];
+  const scriptsEligible =
+    unresolvedFields.includes("scripts") || scripts.length > 0;
+  const languagesEligible =
+    unresolvedFields.includes("languages") || languages.length > 0;
+  return {
+    eligible: scriptsEligible && languagesEligible,
+    coverage: { scripts, languages, unresolvedFields },
+  };
+}
+
+function sharedCoverageRationale(coverage: SharedPairingCoverage): string {
+  const evidenced = [
+    ...(coverage.scripts.length === 0
+      ? []
+      : [`Shared scripts: ${coverage.scripts.join(", ")}.`]),
+    ...(coverage.languages.length === 0
+      ? []
+      : [`Shared languages: ${coverage.languages.join(", ")}.`]),
+  ];
+  const unresolved =
+    coverage.unresolvedFields.length === 0
+      ? []
+      : [
+          `Coverage unresolved for ${coverage.unresolvedFields.join(", ")} because one or both families lack evidence.`,
+        ];
+  return [...evidenced, ...unresolved].join(" ");
+}
+
 export function recommendPairings(
   candidates: readonly FontSummary[],
   brief: RecommendationBrief = {},
-): FontPairing[] {
+): RecommendedPairing[] {
   const eligible = rankCandidates(candidates, brief).map(
     ({ family }) => family,
   );
-  const pairings: Array<FontPairing & { readonly order: number }> = [];
+  const pairings: Array<RecommendedPairing & { readonly order: number }> = [];
   let order = 0;
 
   for (let primaryIndex = 0; primaryIndex < eligible.length; primaryIndex += 1) {
@@ -465,6 +542,8 @@ export function recommendPairings(
     ) {
       const secondary = eligible[secondaryIndex];
       if (secondary === undefined || primary.id === secondary.id) continue;
+      const shared = pairingCoverage(primary, secondary);
+      if (!shared.eligible) continue;
       const primaryCategory = category(primary);
       const secondaryCategory = category(secondary);
       pairings.push({
@@ -472,8 +551,9 @@ export function recommendPairings(
         secondary,
         score: pairingScore(primary, secondary),
         hierarchyAdvice: `Use ${primary.name} for the primary voice and ${secondary.name} at a contrasting weight for supporting hierarchy.`,
-        contrastRationale: `${primaryCategory} versus ${secondaryCategory} category contrast, with weight-range separation, determines this score.`,
+        contrastRationale: `${primaryCategory} versus ${secondaryCategory} category contrast, with weight-range separation, determines this score. ${sharedCoverageRationale(shared.coverage)}`,
         risks: pairingLicenseRisks(primary, secondary),
+        sharedCoverage: shared.coverage,
         order,
       });
       order += 1;
@@ -525,14 +605,17 @@ function normalizedAttributes(
   const firstWeight = weights[0];
   const lastWeight = weights.at(-1);
   return {
-    classification: family.classification ?? null,
+    classification:
+      family.classification === undefined
+        ? null
+        : canonicalText(family.classification),
     weightRange:
       firstWeight === undefined || lastWeight === undefined
         ? null
         : [firstWeight, lastWeight],
     styleCount: family.styleCount,
-    scripts: [...(family.scripts ?? [])],
-    languages: [...(family.languages ?? [])],
+    scripts: canonicalUnique(family.scripts),
+    languages: canonicalUnique(family.languages),
   };
 }
 

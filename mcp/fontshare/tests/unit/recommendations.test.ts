@@ -9,6 +9,7 @@ import {
 import {
   CompareFontsResultSchema,
   RecommendFontsResultSchema,
+  RecommendPairingsResultSchema,
   type FontSummary,
 } from "../../src/schemas.js";
 
@@ -321,6 +322,68 @@ describe("recommendPairings", () => {
 
     expect(pair!.contrastRationale).toMatch(/sans versus serif/i);
   });
+
+  it("rejects pairs with evidenced but disjoint script or language coverage", () => {
+    const disjoint = family({
+      id: "disjoint",
+      name: "Disjoint",
+      scripts: ["Cyrillic"],
+      languages: ["Ukrainian"],
+    });
+
+    expect(recommendPairings([sans, disjoint])).toEqual([]);
+  });
+
+  it("matches shared coverage case-insensitively and emits canonical coverage", () => {
+    const primary = family({
+      id: "case-primary",
+      name: "Case Primary",
+      scripts: [" latin ", "CYRILLIC"],
+      languages: [" english ", "UKRAINIAN"],
+    });
+    const secondary = family({
+      id: "case-secondary",
+      name: "Case Secondary",
+      scripts: ["cyrillic", "LATIN"],
+      languages: ["ukrainian", "ENGLISH"],
+      classification: "Serif",
+    });
+    const [pair] = recommendPairings([primary, secondary], {
+      requiredScripts: ["latin", "CYRILLIC"],
+      requiredLanguages: ["ENGLISH", "ukrainian"],
+    });
+
+    expect(pair!.sharedCoverage).toEqual({
+      scripts: ["Cyrillic", "Latin"],
+      languages: ["English", "Ukrainian"],
+      unresolvedFields: [],
+    });
+    expect(pair!.contrastRationale).toMatch(
+      /shared scripts: Cyrillic, Latin.*shared languages: English, Ukrainian/i,
+    );
+    expect(
+      RecommendPairingsResultSchema.safeParse({
+        pairings: [pair],
+        warnings: [],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("reports unresolved shared coverage when one side lacks evidence", () => {
+    const unresolved = family({
+      id: "unresolved-coverage",
+      name: "Unresolved Coverage",
+      scripts: undefined,
+      languages: undefined,
+    });
+    const [pair] = recommendPairings([sans, unresolved]);
+
+    expect(pair!.sharedCoverage.unresolvedFields).toEqual([
+      "scripts",
+      "languages",
+    ]);
+    expect(pair!.contrastRationale).toMatch(/coverage unresolved/i);
+  });
 });
 
 describe("compareFamilies", () => {
@@ -363,5 +426,36 @@ describe("compareFamilies", () => {
         warnings: [],
       }).success,
     ).toBe(true);
+  });
+
+  it("canonically normalizes comparison attributes without mutating provider data", () => {
+    const noisy = family({
+      id: "noisy",
+      name: "Noisy",
+      classification: "  GEOMETRIC   sans  ",
+      scripts: ["latin", " CYRILLIC ", "LATIN"],
+      languages: ["zulu", " english ", "ENGLISH"],
+    });
+    const reordered = family({
+      ...noisy,
+      id: "reordered",
+      name: "Reordered",
+      scripts: ["LATIN", "cyrillic", "latin"],
+      languages: ["ENGLISH", "ZULU", "english"],
+    });
+    const original = structuredClone(noisy);
+
+    const noisyAttributes = compareFamilies([noisy, second])[0]!
+      .normalizedAttributes;
+    const reorderedAttributes = compareFamilies([reordered, second])[0]!
+      .normalizedAttributes;
+
+    expect(noisyAttributes).toMatchObject({
+      classification: "Geometric Sans",
+      scripts: ["Cyrillic", "Latin"],
+      languages: ["English", "Zulu"],
+    });
+    expect(reorderedAttributes).toEqual(noisyAttributes);
+    expect(noisy).toEqual(original);
   });
 });

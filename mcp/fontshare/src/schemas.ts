@@ -360,6 +360,14 @@ export const RecommendFontsResultSchema = z
   })
   .strict();
 
+export const SharedPairingCoverageSchema = z
+  .object({
+    scripts: z.array(normalizedText),
+    languages: z.array(normalizedText),
+    unresolvedFields: z.array(normalizedText),
+  })
+  .strict();
+
 export const FontPairingSchema = z
   .object({
     primary: FontSummarySchema,
@@ -368,6 +376,7 @@ export const FontPairingSchema = z
     hierarchyAdvice: normalizedText,
     contrastRationale: normalizedText,
     risks: z.array(normalizedText),
+    sharedCoverage: SharedPairingCoverageSchema.optional(),
   })
   .strict()
   .superRefine((pairing, context) => {
@@ -568,6 +577,9 @@ export type RecommendFontsResult = z.infer<
   typeof RecommendFontsResultSchema
 >;
 export type FontPairing = z.infer<typeof FontPairingSchema>;
+export type SharedPairingCoverage = z.infer<
+  typeof SharedPairingCoverageSchema
+>;
 export type RecommendPairingsResult = z.infer<
   typeof RecommendPairingsResultSchema
 >;
