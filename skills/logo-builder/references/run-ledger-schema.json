@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Logo Builder Run Ledger",
+  "type": "object",
+  "required": ["brand", "run_id", "current_phase", "phases", "tool_probes", "events", "rejections"],
+  "additionalProperties": false,
+  "properties": {
+    "brand": { "type": "string", "minLength": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "current_phase": { "enum": ["recon", "brief", "ideate", "direction", "concept", "spec", "build", "validate", "export"] },
+    "tool_probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["capability", "tool", "status", "evidence", "checked_at"],
+        "additionalProperties": false,
+        "properties": {
+          "capability": { "type": "string" },
+          "tool": { "type": "string" },
+          "status": { "enum": ["available", "unavailable", "declined"] },
+          "evidence": { "type": "string", "minLength": 1 },
+          "checked_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["event", "phase", "artifact_version", "evidence", "recorded_at"],
+        "additionalProperties": false,
+        "properties": {
+          "event": { "enum": ["artifact_created", "tool_invoked", "approval_recorded", "enforcer_decision", "rejection_recorded"] },
+          "phase": { "enum": ["recon", "brief", "ideate", "direction", "concept", "spec", "build", "validate", "export"] },
+          "artifact_version": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1 },
+          "sha256": { "type": ["string", "null"], "pattern": "^[A-Fa-f0-9]{64}$" },
+          "recorded_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["artifact_version", "artifacts", "enforcer"],
+        "additionalProperties": false,
+        "properties": {
+          "artifact_version": { "type": "string", "minLength": 1 },
+          "artifacts": { "type": "array" },
+          "user_approval": {
+            "type": ["object", "null"],
+            "required": ["artifact_version", "quote"],
+            "additionalProperties": false,
+            "properties": {
+              "artifact_version": { "type": "string" },
+              "quote": { "type": "string" }
+            }
+          },
+          "enforcer": {
+            "type": "object",
+            "required": ["decision", "artifact_version", "reasons", "required_actions", "checked_at"],
+            "additionalProperties": false,
+            "properties": {
+              "decision": { "enum": ["PASS", "BLOCK", "NEEDS_EVIDENCE"] },
+              "artifact_version": { "type": "string" },
+              "reasons": { "type": "array", "items": { "type": "string" } },
+              "required_actions": { "type": "array", "items": { "type": "string" } },
+              "checked_at": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
+      }
+    },
+    "rejections": { "type": "array" }
+  }
+}

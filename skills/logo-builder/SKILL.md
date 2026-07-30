@@ -3,7 +3,7 @@ name: logo-builder
 description: Use when creating, refining, evaluating, or exporting logos, brand marks, wordmarks, monograms, app icons, favicons, identity patterns, or responsive logo systems.
 ---
 
-# Logo Builder (v4.1 — evidence-first, spec-first)
+# Logo Builder (v5.0 — evidence-first, enforcer-gated, spec-first)
 
 Nine phases: **Recon → Brief → Ideate → Direction → Concept → SPEC → Build → Validate → Export**.
 
@@ -11,6 +11,12 @@ The architectural rule: **the spec is the source of truth, written BEFORE buildi
 downstream is generated from `design-spec.json` and validated against it. If an output isn't in
 the spec it shouldn't exist; if the spec requires it and it's missing or failing, the run is
 BLOCKED — never silently ship a partial deliverable set.
+
+The governance rule: **the primary designer never approves its own phase transition.** Read
+`references/enforcer.md`, create `logo-run.json` from `references/run-ledger-schema.json`, and
+spawn a separate read-only Logo Process Enforcer when subagents are available. Only its `PASS`
+unlocks the next phase. Generic “continue,” “proceed,” or “let's go” language does not approve a
+named artifact version, waive evidence, or unlock a phase.
 
 ## Two things to settle in the first five minutes
 
@@ -28,7 +34,9 @@ delivery is not. Same for anything needing a physical Pantone book or a legal op
 
 Phase 2 sheets and Phase 6 Path B need one. Both Claude Code and Codex can use all of these:
 
-1. **Codex CLI on a ChatGPT subscription** — if `codex` is installed and signed in, gpt-image-2
+1. **Host-native ChatGPT Images / `gpt-image-2` tool** — use it when available and record the
+   invocation and saved artifact. Do not replace it with HTML/CSS or inline SVG for speed.
+2. **Codex CLI on a ChatGPT subscription** — if `codex` is installed and signed in, gpt-image-2
    works with no API key:
    ```bash
    codex exec -s workspace-write --skip-git-repo-check --enable image_generation \
@@ -38,13 +46,14 @@ Phase 2 sheets and Phase 6 Path B need one. Both Claude Code and Codex can use a
    `--ephemeral` — the session isn't persisted and the image payload is lost. It gives you no
    output-dimension control and unreliable transparency, both harmless here because this skill
    mandates solid-white backgrounds and sets dimensions at the raster stage.
-2. **Direct Images API** — if `OPENAI_API_KEY` is set, call it from the build script.
-3. **Manual bridge** — no CLI, no key: hand the prompts to the user, they paste into ChatGPT and
+3. **Direct Images API** — if `OPENAI_API_KEY` is set, call it from the build script.
+4. **Manual bridge** — no CLI, no key: hand the prompts to the user, they paste into ChatGPT and
    return the renders. Screenshots are fine.
-4. **Inline SVG roughs** — last resort. These test geometry, not styling. Say so, and offer the
+5. **Inline SVG roughs** — last resort. These test geometry, not styling. Say so, and offer the
    manual bridge alongside.
 
-Record which backend you used in the validation report.
+Probe in this order and record evidence in `logo-run.json`. Inline SVG is allowed only when
+higher-priority routes are unavailable or explicitly declined.
 
 ---
 
@@ -58,7 +67,8 @@ This is close to free and it pays three ways: it hands you the real palette, it 
 concrete bar to beat, and it tells you which equity to *keep*. A rebrand that throws away a
 recognisable colour or wordmark treatment for no reason is a downgrade dressed as a redesign.
 
-If there's genuinely nothing to look at, say so in one line and move on.
+If there is no incumbent, say so, then research before briefing. A new brand is not permission to
+skip evidence.
 
 Write an evidence table with `observed`, `source`, `design implication`, and `confidence`.
 Separate observations from interpretations. Read the actual product copy, audience, workflow,
@@ -67,6 +77,18 @@ disclose the gap instead of claiming the site was reviewed.
 
 Inspect every user-supplied visual reference. Extract shared traits—not assets to copy—covering
 silhouette, visual weight, colour behaviour, typography, negative space, proportion, and energy.
+
+Every run must include three research lanes:
+
+1. **Category collision:** direct and adjacent brands used to identify conventions.
+2. **Broad inspiration:** unrelated identities, packaging, editorial systems, product interfaces,
+   art, or architecture used to extract form principles.
+3. **Typography/form:** sourced references for letterform character, silhouette, negative space,
+   proportion, rhythm, and motion.
+
+Competitors are not the only or primary inspiration set. Inspect sources directly; search snippets,
+unattributed images, and model memory do not count. Write `research/source-ledger.md`,
+`research/comparison-matrix.md`, and `research/taste-board.*`; the enforcer must pass Recon.
 
 When category saturation or collision screening would benefit from a broad brand corpus, read
 `references/brand-corpus.md`. Use corpus marks as comparison evidence only, never as source
@@ -95,8 +117,9 @@ Explicitly record:
 
 Default an existing brand to `refresh` + `preserve/evolve`. Never replace its palette with trend
 colours merely to make it feel like a startup. A colour reset requires explicit approval.
-Show the concise brief and evidence table to the user. **Gate here.** “Proceed” or “I don’t mind”
-permits low-risk execution choices; it is not permission to discard observed brand equity.
+Version and show the concise brief, evidence table, and observable acceptance criteria. **Hard
+gate here.** Generic momentum language is not approval. Record the named artifact version and
+exact approval quote in `logo-run.json`.
 
 Close the phase by listing the human-only tasks (see above) so nothing surprises anyone later.
 
@@ -118,16 +141,16 @@ So work in this order:
    in one plain sentence, and look for a metaphor for *that*. "Scattered supplier emails become
    one organised booking" is a shape. "Booking software" is not.
 3. **Style directions.** 3-4 one-line directions with genuinely distinct form languages.
-4. **Taste calibration.** Convert approved references into 4-6 concrete form rules. If a user
-   rejects the work as “poor design” and taste remains unclear, request visual references before
-   generating another concept round.
+4. **Taste calibration.** Convert the approved taste board and references into 4-6 concrete form
+   rules. If taste remains unclear, the enforcer returns `NEEDS_EVIDENCE`; momentum is irrelevant.
 5. **Exploration sheet — required private artifact.** Produce 9+ loose monochrome roughs and save them
    to `explore/`. Then look at them and say out loud which ones are dead and why. Skipping this
    and jumping to polished concepts is how you end up presenting three versions of one idea.
    With an image backend: "Sheet of 9 rough logo concept sketches in a 3x3 grid, solid black
    marks on white … flat 2D, no gradients, no shadows, no text". Without one, hand-construct
    geometric roughs — they test geometry, not styling, so flag that.
-   Roughs are internal thinking: do not show crude inline SVGs or first-generation model output.
+   Write `explore/manifest.json` and a kill log. Roughs are private: never show crude HTML/CSS/SVG
+   sketches or first-generation model output as concepts.
 6. **Colour check.** Apply only the brief-approved palette to survivors and compare them with
    the live product.
 7. **Converge.** Present only directions that clear the quality floor below. Gate here.
@@ -144,7 +167,11 @@ geometry — non-mechanical repeat, palette-capped.
 
 ## Phase 4: Concept — score, then pick
 
-Evaluate 2-3 concepts **grayscale-first internally**. Present each in the approved brand palette,
+Evaluate 2-3 concepts **grayscale-first internally**. Before presentation, render the exact name
+with real Fontshare candidates and record family, version, source, licence, script coverage,
+weight, and shaping features. Model-generated lettering is never credible wordmark typography.
+
+Present each passing concept in the approved brand palette,
 in a real primary-use context, and at 16px. Score 1-5 on **craft, simplicity, memorability,
 timelessness, versatility, appropriateness, distinctiveness, meaning, brand fidelity, and
 reference fit**.
@@ -157,9 +184,13 @@ it resembles a stock symbol or supplied reference too closely.
 If all your concepts fail that bar, say so plainly and go back. It costs one more round; the
 alternative costs a rebrand.
 
+If fewer than two concepts pass every must-have criterion and the four 4/5 floors, show none.
+Return to ideation; never lower the floor to provide choices. The enforcer independently checks
+the scorecard, renders, typography evidence, reference comparison, and topology.
+
 Recommend a winner with rationale. User picks. Gate here.
 
-For wordmarks, shortlist typography before selection: render the exact brand name, required
+For wordmarks, shortlist typography before concept presentation: render the exact brand name, required
 punctuation/numerals, and required scripts; record family, version, source, licence, weight, and
 shaping features. Reject a typeface whose licence or language coverage is unresolved.
 
@@ -277,6 +308,10 @@ Fix and re-render until clean. Two or three rounds is normal and healthy.
 Run a validation pass against the spec and write `validation-report.json` (schema in
 `references/spec-schema.md`) plus a table for the user.
 
+The enforcer inspects artifacts and invocation records; primary-designer self-attestation is not
+evidence. It verifies chronology, spec-to-SVG derivation, renders, Fontshare provenance, shaping,
+and export completeness.
+
 **A. Automated (script):** every file in `export_matrix` exists and is non-empty; SVGs contain
 only palette colours; all tiers present or a waiver recorded; coordinates disciplined; a 16px
 render of the glyph tier produced.
@@ -298,6 +333,12 @@ Fix failures by simplifying, thickening, or spacing — almost never by adding d
 protocol: grayscale-first comparisons, a deliberate pause before the final pick, ≤3 revision
 rounds, and translate vague feedback into named parameters (weight, gap, angle, hue, proportion).
 
+When a round is rejected, the enforcer returns `BLOCK`. Require a retrospective mapped to the
+criteria, rejected-route record, named assumptions, brief/criteria diff, targeted taste question,
+and approval of the revised artifact. After a second broad rejection, block all generation until
+a newly researched taste board—including non-competitor references—and new form rules are
+approved. Retire the rejected central ideas.
+
 ## Phase 8: Export and spec doc
 
 Deliver the export matrix plus a human-readable spec page: construction summary, responsive
@@ -313,7 +354,7 @@ cell's mouth — the gap is the idea" is a rule someone can actually follow.
 
 ## Quick-start flow
 
-0. Recon the incumbent → 1. Brief + name the human-only tasks → 2. Keyword map, product truth,
-exploration sheet, kill the obvious → pick → 3. Type → 4. 2-3 scored concepts, distinctiveness
-floor enforced → pick → 5. **Write design-spec.json, confirm** → 6. Build from spec + visual QA
-loop → 7. Validate, show the report, name what's blocked → 8. Ship pack + spec page.
+Start enforcer + ledger → Recon three lanes + `PASS` → versioned Brief + named approval + `PASS`
+→ private exploration manifest/kill log + `PASS` → real-font specimens + at least two passing
+concepts + `PASS` → approved `design-spec.json` + `PASS` → build/QA + `PASS` → validate + `PASS`
+→ ship pack + spec page.
