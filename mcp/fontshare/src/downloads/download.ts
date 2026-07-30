@@ -66,6 +66,8 @@ export const DEFAULT_DOWNLOAD_DEADLINE_MS = 30_000;
 export const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 3;
 const MAX_NOTICE_BYTES = 1024 * 1024;
+const MAX_CSS_ANCILLARY_BYTES = 256 * 1024;
+const MAX_EOT_ANCILLARY_BYTES = 16 * 1024 * 1024;
 
 const NoticeSchema = z
   .object({
@@ -471,7 +473,9 @@ function assertSelectedStyleSemantics(
       : (decodedFamily === familyToken &&
           decodedSubfamily === expectedStyle) ||
         (decodedFamily === expectedIdentity &&
-          ["regular", "italic", "oblique"].includes(decodedSubfamily));
+          ["regular", "italic", "oblique"].includes(decodedSubfamily)) ||
+        (decodedSubfamily !== "regular" &&
+          `${decodedFamily}${decodedSubfamily}` === expectedIdentity);
   const fullAndPostscriptAgree =
     style.variable === true
       ? [
@@ -778,7 +782,6 @@ async function fetchArchive(
     try {
       response = await dependencies.fetch(current, {
         method: "GET",
-        headers: { accept: "application/zip" },
         redirect: "manual",
         signal,
       });
@@ -972,10 +975,68 @@ function parseNotice(file: ExtractedFile): LicenseMetadata["notices"][number] {
   return { sourceName: path.posix.basename(file.archiveName), text };
 }
 
+function isDiscardedAncillary(
+  file: ExtractedFile,
+  familyName: string,
+  familyStyles: readonly FontStyle[],
+): boolean {
+  const segments = file.archiveName.split("/");
+  const basename = segments.at(-1)!;
+  const extension = path.posix.extname(basename).toLowerCase();
+  const stem = comparisonToken(
+    basename.slice(0, basename.length - extension.length),
+  );
+  const family = comparisonToken(familyName);
+  const directories = segments
+    .slice(0, -1)
+    .map((segment) => segment.toLowerCase());
+  const webLocation =
+    directories.includes("web") || directories.includes("webfonts");
+  const knownStyleIdentity = familyStyles.some(
+    (style) => stem === `${family}${expectedSemanticStyle(style)}`,
+  );
+
+  if (
+    extension === ".eot" &&
+    webLocation &&
+    knownStyleIdentity &&
+    file.bytes.byteLength <= MAX_EOT_ANCILLARY_BYTES
+  ) {
+    return true;
+  }
+  if (
+    extension === ".css" &&
+    webLocation &&
+    stem === family &&
+    file.bytes.byteLength <= MAX_CSS_ANCILLARY_BYTES
+  ) {
+    return true;
+  }
+  return (
+    (segments.length === 1 || webLocation) &&
+    /^readme(?:[-_ ].*)?\.(?:txt|md)$/i.test(basename) &&
+    file.bytes.byteLength <= MAX_NOTICE_BYTES
+  );
+}
+
+function selectedSourceOrder(file: SelectedFont): string {
+  const directories = file.archiveName
+    .split("/")
+    .slice(0, -1)
+    .map((segment) => segment.toLowerCase());
+  const priority = directories.includes("desktop")
+    ? "0"
+    : directories.includes("web")
+      ? "1"
+      : "2";
+  return `${priority}:${file.archiveName.normalize("NFC").toLowerCase()}`;
+}
+
 function classifyExtractedFiles(
   files: readonly ExtractedFile[],
   styles: readonly FontStyle[],
   familyName: string,
+  familyStyles: readonly FontStyle[],
 ): Readonly<{
   selected: SelectedFont[];
   notices: LicenseMetadata["notices"];
@@ -1018,27 +1079,49 @@ function classifyExtractedFiles(
         }
         assertSelectedStyleSemantics(semantics, style, familyName);
         const outputName = path.posix.basename(file.archiveName);
-        if (
-          selected.some(
-            (candidate) =>
-              candidate.outputName.normalize("NFC").toLowerCase() ===
-              outputName.normalize("NFC").toLowerCase(),
-          )
-        ) {
-          throw blocked("Selected font output names collided.");
-        }
-        selected.push({
+        const candidate: SelectedFont = {
           ...file,
           outputName,
           format,
           styleId: style.id,
-        });
+        };
+        const duplicateIndex = selected.findIndex(
+          (current) =>
+            current.outputName.normalize("NFC").toLowerCase() ===
+            outputName.normalize("NFC").toLowerCase(),
+        );
+        if (duplicateIndex === -1) {
+          selected.push(candidate);
+        } else {
+          const duplicate = selected[duplicateIndex]!;
+          if (
+            duplicate.format !== candidate.format ||
+            duplicate.bytes.byteLength !== candidate.bytes.byteLength ||
+            sha256(duplicate.bytes) !== sha256(candidate.bytes) ||
+            !Buffer.from(duplicate.bytes).equals(
+              Buffer.from(candidate.bytes),
+            )
+          ) {
+            throw blocked(
+              "Selected font output names had conflicting contents.",
+            );
+          }
+          if (
+            selectedSourceOrder(candidate) <
+            selectedSourceOrder(duplicate)
+          ) {
+            selected[duplicateIndex] = candidate;
+          }
+        }
         matchedStyles.add(style.id);
       }
       continue;
     }
     if (isNoticeName(file.archiveName)) {
       notices.push(parseNotice(file));
+      continue;
+    }
+    if (isDiscardedAncillary(file, familyName, familyStyles)) {
       continue;
     }
     throw blocked("The archive contained an unexpected non-font file.");
@@ -1492,6 +1575,7 @@ export async function downloadFont(
       extracted,
       styles,
       verified.family.name,
+      verified.family.styles,
     );
     const relativeDestination =
       verified.destination ??

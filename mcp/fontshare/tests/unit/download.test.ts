@@ -197,6 +197,14 @@ function validTtf(
     width?: number;
     slant?: "normal" | "italic" | "oblique";
     italicAngle?: number;
+    vendorId?: string;
+    axis?: Readonly<{
+      tag: string;
+      name: string;
+      min: number;
+      default: number;
+      max: number;
+    }>;
   }> = {},
 ): Uint8Array {
   const familyName = options.familyName ?? "Satoshi";
@@ -260,7 +268,7 @@ function validTtf(
   table.writeInt16BE(500, 2);
   table.writeUInt16BE(options.weight ?? 400, 4);
   table.writeUInt16BE(options.width ?? 5, 6);
-  table.write("TEST", 58, 4, "ascii");
+  table.write(options.vendorId ?? "TEST", 58, 4, "ascii");
   table.writeUInt16BE(
     slant === "italic"
       ? 0x0001
@@ -277,7 +285,7 @@ function validTtf(
   table.writeUInt16BE(200, 76);
   tables.set("OS/2", table);
 
-  const names = [
+  const names: Array<readonly [number, Buffer]> = [
     [1, utf16be(familyName)],
     [2, utf16be(styleName)],
     [4, utf16be(options.fullName ?? `${familyName} ${styleName}`)],
@@ -288,7 +296,10 @@ function validTtf(
           `${familyName.replace(/\s+/g, "")}-${styleName.replace(/\s+/g, "")}`,
       ),
     ],
-  ] as const;
+    ...(options.axis === undefined
+      ? []
+      : [[256, utf16be(options.axis.name)] as const]),
+  ];
   const namesOffset = 6 + names.length * 12;
   const nameLength = names.reduce(
     (total, [, value]) => total + value.byteLength,
@@ -311,6 +322,22 @@ function validTtf(
     stringOffset += value.byteLength;
   }
   tables.set("name", table);
+  if (options.axis !== undefined) {
+    table = Buffer.alloc(36);
+    table.writeUInt32BE(0x00010000, 0);
+    table.writeUInt16BE(16, 4);
+    table.writeUInt16BE(2, 6);
+    table.writeUInt16BE(1, 8);
+    table.writeUInt16BE(20, 10);
+    table.writeUInt16BE(0, 12);
+    table.writeUInt16BE(8, 14);
+    table.write(options.axis.tag, 16, 4, "ascii");
+    table.writeInt32BE(options.axis.min * 65_536, 20);
+    table.writeInt32BE(options.axis.default * 65_536, 24);
+    table.writeInt32BE(options.axis.max * 65_536, 28);
+    table.writeUInt16BE(256, 34);
+    tables.set("fvar", table);
+  }
   table = Buffer.alloc(32);
   table.writeUInt32BE(0x00030000, 0);
   table.writeInt32BE(
@@ -625,6 +652,34 @@ describe("font semantic validation", () => {
 });
 
 describe("downloadFont extraction and placement", () => {
+  it("omits a narrow ZIP Accept header that the official endpoint rejects", async () => {
+    const projectRoot = await projectDirectory();
+    let observedAccept: string | null = null;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      observedAccept = new Headers(init?.headers).get("accept");
+      return observedAccept === "application/zip"
+        ? archiveResponse(new Uint8Array(), undefined, { status: 406 })
+        : archiveResponse(regularArchive());
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch,
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
+    expect(observedAccept).toBeNull();
+  });
+
   it("downloads a selected style, persists complete metadata, and records an OFL notice", async () => {
     const projectRoot = await projectDirectory();
     const fetch = vi.fn<typeof globalThis.fetch>(
@@ -996,6 +1051,112 @@ describe("downloadFont extraction and placement", () => {
     ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
+  it("discards bounded family web ancillary files without installing or interpreting them", async () => {
+    const projectRoot = await projectDirectory();
+    const result = await downloadFont(
+      {
+        family: family(),
+        styleIds: ["satoshi-regular"],
+        projectRoot,
+        licenseAcknowledgement: "OFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch: async () =>
+          archiveResponse(
+            regularArchive(validTtf(), [
+              {
+                name: "Fonts/WEB/Satoshi-Regular.eot",
+                bytes: new Uint8Array([0x4c, 0x50, 0x00, 0x00]),
+              },
+              {
+                name: "Fonts/WEB/Satoshi.css",
+                bytes: new TextEncoder().encode(
+                  '@import "https://evil.example/fonts.css"; @font-face { src: url("https://evil.example/font.woff2"); }',
+                ),
+              },
+              {
+                name: "Fonts/WEB/README.md",
+                bytes: new TextEncoder().encode(
+                  "Redacted family archive instructions.",
+                ),
+              },
+            ]),
+          ),
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+      },
+    );
+
+    expect(result.files.map((file) => file.relativePath)).toEqual([
+      "Satoshi-Regular.ttf",
+    ]);
+    for (const name of [
+      "Satoshi-Regular.eot",
+      "Satoshi.css",
+      "README.md",
+    ]) {
+      await expect(access(path.join(result.destination, name))).rejects
+        .toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it.each([
+    {
+      label: "executable suffix spoof",
+      entry: {
+        name: "Fonts/WEB/Satoshi-Regular.eot.exe",
+        bytes: new Uint8Array([0x4d, 0x5a]),
+      },
+    },
+    {
+      label: "license-looking EOT",
+      entry: {
+        name: "Fonts/WEB/OFL.eot",
+        bytes: new Uint8Array([0x4c, 0x50]),
+      },
+    },
+    {
+      label: "oversized family CSS",
+      entry: {
+        name: "Fonts/WEB/Satoshi.css",
+        bytes: new Uint8Array(300 * 1024),
+      },
+    },
+    {
+      label: "family-prefix CSS collision",
+      entry: {
+        name: "Fonts/WEB/SatoshiPayload.css",
+        bytes: new TextEncoder().encode("/* redacted */"),
+      },
+    },
+    {
+      label: "family-prefix EOT collision",
+      entry: {
+        name: "Fonts/WEB/SatoshiMalware.eot",
+        bytes: new Uint8Array([0x4c, 0x50]),
+      },
+    },
+  ])("blocks unsafe ancillary input: $label", async ({ entry }) => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(regularArchive(validTtf(), [entry])),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
   it("rejects a semantically unrelated font renamed as the requested style", async () => {
     const projectRoot = await projectDirectory();
 
@@ -1315,6 +1476,223 @@ describe("downloadFont extraction and placement", () => {
         },
       ),
     ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
+  });
+
+  it.each([
+    {
+      label: "Light",
+      decodedFamily: "Poppins",
+      decodedSubfamily: "Light",
+      weight: 300,
+      slant: "normal" as const,
+    },
+    {
+      label: "Medium",
+      decodedFamily: "Poppins",
+      decodedSubfamily: "Medium",
+      weight: 500,
+      slant: "normal" as const,
+    },
+    {
+      label: "Bold Italic",
+      decodedFamily: "Poppins Bold",
+      decodedSubfamily: "Italic",
+      weight: 700,
+      slant: "italic" as const,
+    },
+  ])(
+    "accepts a composed legacy identity for $label",
+    async ({
+      label,
+      decodedFamily,
+      decodedSubfamily,
+      weight,
+      slant,
+    }) => {
+      const projectRoot = await projectDirectory();
+      const styleId = `poppins-${label.toLowerCase().replace(/\s+/g, "-")}`;
+      const selectedFamily = family({
+        id: "poppins",
+        name: "Poppins",
+        familyUrl: "https://www.fontshare.com/fonts/poppins",
+        styles: [
+          {
+            id: styleId,
+            name: label,
+            weight,
+            slant,
+            formats: ["ttf"],
+            downloadUrl:
+              "https://api.fontshare.com/v2/fonts/download/poppins",
+          },
+        ],
+      });
+      const identity = `Poppins ${label}`;
+
+      await expect(
+        downloadFont(
+          {
+            family: selectedFamily,
+            styleIds: [styleId],
+            projectRoot,
+            licenseAcknowledgement: "OFL",
+            signal: new AbortController().signal,
+          },
+          {
+            fetch: async () =>
+              archiveResponse(
+                zip([
+                  {
+                    name: `${identity.replace(/\s+/g, "-")}.ttf`,
+                    bytes: validTtf({
+                      familyName: decodedFamily,
+                      styleName: decodedSubfamily,
+                      fullName: identity,
+                      postscriptName: identity.replace(/\s+/g, "-"),
+                      weight,
+                      slant,
+                    }),
+                  },
+                  {
+                    name: "OFL.txt",
+                    bytes: new TextEncoder().encode(OFL_NOTICE_TEXT),
+                  },
+                ]),
+                "https://api.fontshare.com/v2/fonts/download/poppins",
+              ),
+            clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          },
+        ),
+      ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
+    },
+  );
+
+  it("collapses identical desktop and web duplicate selected outputs", async () => {
+    const projectRoot = await projectDirectory();
+    const axis = {
+      tag: "wght",
+      name: "Weight",
+      min: 300,
+      default: 400,
+      max: 900,
+    };
+    const variableBytes = validTtf({
+      familyName: "Satoshi Variable",
+      styleName: "Regular",
+      fullName: "Satoshi Variable",
+      postscriptName: "Satoshi-Variable",
+      axis,
+    });
+    const variableFamily = family({
+      styles: [
+        {
+          id: "satoshi-variable",
+          name: "Variable",
+          slant: "normal",
+          variable: true,
+          axes: [axis],
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/satoshi",
+        },
+      ],
+    });
+
+    const result = await downloadFont(
+      {
+        family: variableFamily,
+        styleIds: ["satoshi-variable"],
+        projectRoot,
+        licenseAcknowledgement: "OFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch: async () =>
+          archiveResponse(
+            zip([
+              {
+                name: "Fonts/WEB/satoshi-variable.ttf",
+                bytes: variableBytes,
+              },
+              {
+                name: "Fonts/Desktop/Satoshi-Variable.ttf",
+                bytes: variableBytes,
+              },
+              {
+                name: "OFL.txt",
+                bytes: new TextEncoder().encode(OFL_NOTICE_TEXT),
+              },
+            ]),
+          ),
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+      },
+    );
+
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0]?.relativePath).toBe("Satoshi-Variable.ttf");
+  });
+
+  it("blocks conflicting desktop and web duplicate selected outputs", async () => {
+    const projectRoot = await projectDirectory();
+    const axis = {
+      tag: "wght",
+      name: "Weight",
+      min: 300,
+      default: 400,
+      max: 900,
+    };
+    const fontOptions = {
+      familyName: "Satoshi Variable",
+      styleName: "Regular",
+      fullName: "Satoshi Variable",
+      postscriptName: "Satoshi-Variable",
+      axis,
+    };
+    const variableFamily = family({
+      styles: [
+        {
+          id: "satoshi-variable",
+          name: "Variable",
+          slant: "normal",
+          variable: true,
+          axes: [axis],
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/satoshi",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: variableFamily,
+          styleIds: ["satoshi-variable"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              zip([
+                {
+                  name: "Fonts/Desktop/Satoshi-Variable.ttf",
+                  bytes: validTtf(fontOptions),
+                },
+                {
+                  name: "Fonts/WEB/Satoshi-Variable.ttf",
+                  bytes: validTtf({
+                    ...fontOptions,
+                    vendorId: "ALT1",
+                  }),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
   it("never overwrites a different existing file", async () => {
