@@ -38,9 +38,15 @@ export type AtomicPlacementIdentity = Readonly<{
 }>;
 
 export type AtomicPlacementReceipt = Readonly<{
+  capability: "atomic-placement";
+}>;
+
+export type AtomicPlacementReceiptContext = Readonly<{
+  projectRoot: string;
   destinationPath: string;
   expectedHash: string;
-  identity: AtomicPlacementIdentity;
+  stageIdentity: AtomicPlacementIdentity;
+  preStateIdentity: AtomicPlacementIdentity | undefined;
 }>;
 
 export type AtomicPlacementResult =
@@ -52,7 +58,18 @@ export type AtomicPlacementResult =
       outcome: "already-present";
     }>;
 
-const issuedPlacementReceipts = new WeakSet<object>();
+type PlacementReceiptMetadata = {
+  canonicalDestinationPath: string;
+  stageIdentity: AtomicPlacementIdentity;
+  expectedHash: string;
+  preStateToken: string;
+  attemptNonce: object;
+  identity: AtomicPlacementIdentity;
+  consumed: boolean;
+};
+
+const placementReceiptMetadata =
+  new WeakMap<object, PlacementReceiptMetadata>();
 const ALREADY_PRESENT_RESULT: AtomicPlacementResult = Object.freeze({
   outcome: "already-present",
 });
@@ -67,37 +84,149 @@ function placementIdentity(identity: Stats): AtomicPlacementIdentity {
   });
 }
 
-function issuePlacementReceipt(
-  destinationPath: string,
-  expectedHash: string,
-  identity: Stats,
-): AtomicPlacementResult {
-  const receipt: AtomicPlacementReceipt = Object.freeze({
-    destinationPath,
-    expectedHash,
-    identity: placementIdentity(identity),
-  });
-  issuedPlacementReceipts.add(receipt);
-  return Object.freeze({ outcome: "placed", receipt });
+function placementIdentityToken(
+  identity: AtomicPlacementIdentity | undefined,
+): string {
+  return identity === undefined
+    ? "absent"
+    : [
+        identity.dev,
+        identity.ino,
+        identity.size,
+        identity.mtimeMs,
+        identity.ctimeMs,
+      ].join(":");
 }
 
-export function verifyAtomicPlacementReceipt(
-  receipt: unknown,
-  destinationPath: string,
+function samePlacementIdentity(
+  left: AtomicPlacementIdentity,
+  right: AtomicPlacementIdentity,
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs
+  );
+}
+
+function issuePlacementReceipt(
+  canonicalDestinationPath: string,
   expectedHash: string,
-): AtomicPlacementIdentity | undefined {
+  stageIdentity: Stats,
+  preStateIdentity: Stats | undefined,
+  identity: Stats,
+): Readonly<{
+  receipt: AtomicPlacementReceipt;
+  result: AtomicPlacementResult;
+}> {
+  const receipt: AtomicPlacementReceipt = Object.freeze({
+    capability: "atomic-placement",
+  });
+  placementReceiptMetadata.set(receipt, {
+    canonicalDestinationPath,
+    stageIdentity: placementIdentity(stageIdentity),
+    expectedHash,
+    preStateToken: placementIdentityToken(
+      preStateIdentity === undefined
+        ? undefined
+        : placementIdentity(preStateIdentity),
+    ),
+    attemptNonce: Object.freeze({}),
+    identity: placementIdentity(identity),
+    consumed: false,
+  });
+  return Object.freeze({
+    receipt,
+    result: Object.freeze({ outcome: "placed", receipt }),
+  });
+}
+
+function refreshPlacementReceipt(
+  receipt: AtomicPlacementReceipt,
+  identity: Stats,
+): void {
+  const metadata = placementReceiptMetadata.get(receipt);
+  if (metadata !== undefined && !metadata.consumed) {
+    metadata.identity = placementIdentity(identity);
+  }
+}
+
+export async function consumeAtomicPlacementReceipt(
+  receipt: unknown,
+  context: AtomicPlacementReceiptContext,
+): Promise<AtomicPlacementIdentity | undefined> {
   if (
     typeof receipt !== "object" ||
-    receipt === null ||
-    !issuedPlacementReceipts.has(receipt)
+    receipt === null
   ) {
     return undefined;
   }
-  const issued = receipt as AtomicPlacementReceipt;
-  return issued.destinationPath === destinationPath &&
-    issued.expectedHash === expectedHash
-    ? issued.identity
-    : undefined;
+  const metadata = placementReceiptMetadata.get(receipt);
+  if (
+    metadata === undefined ||
+    metadata.consumed ||
+    metadata.expectedHash !== context.expectedHash ||
+    !samePlacementIdentity(
+      metadata.stageIdentity,
+      context.stageIdentity,
+    ) ||
+    metadata.preStateToken !==
+      placementIdentityToken(context.preStateIdentity)
+  ) {
+    return undefined;
+  }
+  try {
+    const parent = await validateExistingDestinationParent(
+      context.projectRoot,
+      context.destinationPath,
+    );
+    const implementation = pathImplementationForRoot(
+      context.projectRoot,
+    );
+    const canonicalDestinationPath = implementation.join(
+      parent.parent,
+      implementation.basename(context.destinationPath),
+    );
+    if (
+      !platformPathsEqual(
+        implementation,
+        metadata.canonicalDestinationPath,
+        canonicalDestinationPath,
+      )
+    ) {
+      return undefined;
+    }
+    const currentIdentity = await lstat(context.destinationPath);
+    if (
+      !currentIdentity.isFile() ||
+      currentIdentity.isSymbolicLink() ||
+      !samePlacementIdentity(
+        metadata.identity,
+        placementIdentity(currentIdentity),
+      )
+    ) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  metadata.consumed = true;
+  return metadata.identity;
+}
+
+export class PlacementError extends FontshareError {
+  readonly receipt: AtomicPlacementReceipt;
+
+  constructor(
+    failure: FontshareError,
+    receipt: AtomicPlacementReceipt,
+  ) {
+    super(failure.code, failure.message, failure.details);
+    this.name = "PlacementError";
+    this.receipt = receipt;
+  }
 }
 
 function safetyError(
@@ -644,6 +773,22 @@ export async function atomicPlaceNoReplace(
   }
   throwIfPlacementAborted(signal);
 
+  let preStateIdentity: Stats | undefined;
+  try {
+    preStateIdentity = await lstat(destinationPath);
+  } catch (error) {
+    if (!isMissing(error)) {
+      throw safetyError(
+        "FILE_EXISTS",
+        "The destination pre-state could not be safely captured.",
+      );
+    }
+    preStateIdentity = undefined;
+  }
+  const canonicalDestinationPath = implementation.join(
+    finalParent.parent,
+    implementation.basename(destinationPath),
+  );
   try {
     await link(stagedPath, destinationPath);
   } catch (error) {
@@ -689,31 +834,50 @@ export async function atomicPlaceNoReplace(
     );
   }
 
-  if (signal.aborted) {
-    let cleanupFailure: unknown;
-    try {
-      const linkedIdentity = await lstat(destinationPath);
-      if (sameInode(linkedIdentity, stageIdentity)) {
-        await unlinkIfIdentity(destinationPath, linkedIdentity);
-      }
-    } catch (error) {
-      cleanupFailure = error;
+  let linkedIdentity: Stats;
+  try {
+    linkedIdentity = await lstat(destinationPath);
+    if (
+      linkedIdentity.isSymbolicLink() ||
+      !sameInode(stageIdentity, linkedIdentity)
+    ) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "The final file identity did not match the validated stage.",
+      );
     }
-    try {
-      await unlinkIfIdentity(stagedPath, stageIdentity);
-    } catch (error) {
-      cleanupFailure ??= error;
-    }
-    if (cleanupFailure !== undefined) {
-      throw cleanupFailure;
-    }
-    throw safetyError(
-      "DOWNLOAD_BLOCKED",
-      "Atomic placement was aborted after publication and rolled back.",
+  } catch (error) {
+    const issued = issuePlacementReceipt(
+      canonicalDestinationPath,
+      expectedHash,
+      stageIdentity,
+      preStateIdentity,
+      stageIdentity,
     );
+    const failure =
+      error instanceof FontshareError
+        ? error
+        : safetyError(
+            "DOWNLOAD_BLOCKED",
+            "The published file identity could not be verified.",
+          );
+    throw new PlacementError(failure, issued.receipt);
   }
+  const issued = issuePlacementReceipt(
+    canonicalDestinationPath,
+    expectedHash,
+    stageIdentity,
+    preStateIdentity,
+    linkedIdentity,
+  );
 
   try {
+    if (signal.aborted) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "Atomic placement was aborted after publication.",
+      );
+    }
     const postLinkParent = await validateExistingDestinationParent(
       projectRoot,
       destinationPath,
@@ -727,27 +891,7 @@ export async function atomicPlaceNoReplace(
         "The destination parent changed during atomic placement.",
       );
     }
-  } catch (error) {
-    try {
-      const linkedIdentity = await lstat(destinationPath);
-      if (sameInode(linkedIdentity, stageIdentity)) {
-        await unlinkIfIdentity(destinationPath, linkedIdentity);
-      }
-      await unlinkIfIdentity(stagedPath, stageIdentity);
-    } catch {
-      // Preserve the stable parent-substitution failure.
-    }
-    throw error instanceof FontshareError
-      ? error
-      : safetyError(
-          "UNSAFE_PATH",
-          "The destination parent could not be revalidated after placement.",
-        );
-  }
-
-  let finalIdentity: Stats | undefined;
-  try {
-    finalIdentity = await lstat(destinationPath);
+    let finalIdentity = await lstat(destinationPath);
     if (
       finalIdentity.isSymbolicLink() ||
       !sameInode(stageIdentity, finalIdentity)
@@ -757,31 +901,21 @@ export async function atomicPlaceNoReplace(
         "The final file identity did not match the validated stage.",
       );
     }
+    refreshPlacementReceipt(issued.receipt, finalIdentity);
     await inspectExistingFile(
       destinationPath,
       expectedHash,
       checkedBytes,
     );
-  } catch (error) {
-    try {
-      if (finalIdentity !== undefined) {
-        await unlinkIfIdentity(destinationPath, finalIdentity);
-      }
-      await unlinkIfIdentity(stagedPath, stageIdentity);
-    } catch {
-      // Preserve the stable verification failure.
+    await unlinkIfIdentity(stagedPath, stageIdentity);
+    let createdIdentity = await lstat(destinationPath);
+    if (!sameInode(finalIdentity, createdIdentity)) {
+      throw safetyError(
+        "DOWNLOAD_BLOCKED",
+        "The created file identity changed before placement completed.",
+      );
     }
-    throw error instanceof FontshareError
-      ? error
-      : safetyError(
-          "DOWNLOAD_BLOCKED",
-          "The final file could not be safely verified.",
-        );
-  }
-
-  await unlinkIfIdentity(stagedPath, stageIdentity);
-  let createdIdentity: Stats;
-  try {
+    refreshPlacementReceipt(issued.receipt, createdIdentity);
     const settledParent = await validateExistingDestinationParent(
       projectRoot,
       destinationPath,
@@ -795,13 +929,6 @@ export async function atomicPlaceNoReplace(
         "The destination parent changed before placement completed.",
       );
     }
-    createdIdentity = await lstat(destinationPath);
-    if (!sameInode(finalIdentity, createdIdentity)) {
-      throw safetyError(
-        "DOWNLOAD_BLOCKED",
-        "The created file identity changed before placement completed.",
-      );
-    }
     await inspectExistingFile(destinationPath, expectedHash, checkedBytes);
     const verifiedIdentity = await lstat(destinationPath);
     if (!sameFileIdentity(createdIdentity, verifiedIdentity)) {
@@ -811,23 +938,31 @@ export async function atomicPlaceNoReplace(
       );
     }
     createdIdentity = verifiedIdentity;
+    finalIdentity = verifiedIdentity;
+    refreshPlacementReceipt(issued.receipt, finalIdentity);
     if (signal.aborted) {
       throw safetyError(
         "DOWNLOAD_BLOCKED",
         "Atomic placement was aborted before completion.",
       );
     }
+    return issued.result;
   } catch (error) {
     try {
-      await unlinkIfIdentity(destinationPath, finalIdentity);
+      const currentIdentity = await lstat(destinationPath);
+      if (sameInode(stageIdentity, currentIdentity)) {
+        refreshPlacementReceipt(issued.receipt, currentIdentity);
+      }
     } catch {
-      // Preserve the stable final verification failure.
+      // The receipt remains bound to its last verified identity.
     }
-    throw error;
+    const failure =
+      error instanceof FontshareError
+        ? error
+        : safetyError(
+            "DOWNLOAD_BLOCKED",
+            "The published file could not be safely verified.",
+          );
+    throw new PlacementError(failure, issued.receipt);
   }
-  return issuePlacementReceipt(
-    destinationPath,
-    expectedHash,
-    createdIdentity,
-  );
 }

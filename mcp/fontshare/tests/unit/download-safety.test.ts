@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   access,
+  lstat,
   mkdtemp,
   mkdir,
   readFile,
@@ -26,10 +27,12 @@ import {
 
 import {
   DEFAULT_ARCHIVE_LIMITS,
+  PlacementError,
   atomicPlaceNoReplace,
   assertAllowedFontshareUrl,
   assertAllowedRedirect,
   checkNoOverwrite,
+  consumeAtomicPlacementReceipt,
   detectFontFormat,
   readLimitedBody,
   resolveInsideProject,
@@ -1623,6 +1626,130 @@ describe("atomicPlaceNoReplace", () => {
     });
     await expect(readFile(destinationPath)).resolves.toEqual(Buffer.from(bytes));
     await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("consumes an authentic placement receipt exactly once for its matching attempt", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font bytes");
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+    const stageIdentity = await lstat(stagedPath);
+    const result = await atomicPlaceNoReplace({
+      projectRoot: project,
+      stagedPath,
+      destinationPath,
+      expectedHash: sha256(bytes),
+      signal: new AbortController().signal,
+    });
+    expect(result.outcome).toBe("placed");
+    if (result.outcome !== "placed") {
+      throw new Error("Expected an authentic placement receipt");
+    }
+    const context = {
+      projectRoot: project,
+      destinationPath,
+      expectedHash: sha256(bytes),
+      stageIdentity,
+      preStateIdentity: undefined,
+    };
+
+    await expect(
+      consumeAtomicPlacementReceipt(result.receipt, context),
+    ).resolves.toEqual(expect.objectContaining({ size: bytes.byteLength }));
+    await expect(
+      consumeAtomicPlacementReceipt(result.receipt, context),
+    ).resolves.toBeUndefined();
+  });
+
+  it("rejects a receipt for the wrong destination without consuming the matching capability", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const wrongDestinationPath = path.join(parent, "other.ttf");
+    const bytes = new TextEncoder().encode("font bytes");
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+    const stageIdentity = await lstat(stagedPath);
+    const result = await atomicPlaceNoReplace({
+      projectRoot: project,
+      stagedPath,
+      destinationPath,
+      expectedHash: sha256(bytes),
+      signal: new AbortController().signal,
+    });
+    if (result.outcome !== "placed") {
+      throw new Error("Expected an authentic placement receipt");
+    }
+
+    await expect(
+      consumeAtomicPlacementReceipt(result.receipt, {
+        projectRoot: project,
+        destinationPath: wrongDestinationPath,
+        expectedHash: sha256(bytes),
+        stageIdentity,
+        preStateIdentity: undefined,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      consumeAtomicPlacementReceipt(result.receipt, {
+        projectRoot: project,
+        destinationPath,
+        expectedHash: sha256(bytes),
+        stageIdentity,
+        preStateIdentity: undefined,
+      }),
+    ).resolves.toEqual(expect.objectContaining({ size: bytes.byteLength }));
+  });
+
+  it("carries an authentic receipt when validation fails after publication", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font bytes");
+    const signal = new AbortController().signal;
+    let abortedReads = 0;
+    Object.defineProperty(signal, "aborted", {
+      configurable: true,
+      get: () => {
+        abortedReads += 1;
+        return abortedReads >= 3;
+      },
+    });
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+    const stageIdentity = await lstat(stagedPath);
+
+    let failure: unknown;
+    try {
+      await atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+        signal,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(PlacementError);
+    if (!(failure instanceof PlacementError)) {
+      throw new Error("Expected a typed placement failure");
+    }
+    await expect(access(destinationPath)).resolves.toBeUndefined();
+    await expect(
+      consumeAtomicPlacementReceipt(failure.receipt, {
+        projectRoot: project,
+        destinationPath,
+        expectedHash: sha256(bytes),
+        stageIdentity,
+        preStateIdentity: undefined,
+      }),
+    ).resolves.toEqual(expect.objectContaining({ size: bytes.byteLength }));
   });
 
   it("is idempotent for an identical existing destination and consumes the stage", async () => {

@@ -20,9 +20,15 @@ export {
   type RedirectPolicy,
 } from "./network-safety.js";
 export {
+  PlacementError,
   atomicPlaceNoReplace,
   checkNoOverwrite,
+  consumeAtomicPlacementReceipt,
+  type AtomicPlacementIdentity,
   type AtomicPlacementOptions,
+  type AtomicPlacementReceipt,
+  type AtomicPlacementReceiptContext,
+  type AtomicPlacementResult,
 } from "./overwrite-safety.js";
 export {
   resolveInsideProject,

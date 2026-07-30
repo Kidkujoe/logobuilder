@@ -52,9 +52,10 @@ import {
   type RedirectPolicy,
 } from "./network-safety.js";
 import {
+  PlacementError,
   atomicPlaceNoReplace,
   checkNoOverwrite,
-  verifyAtomicPlacementReceipt,
+  consumeAtomicPlacementReceipt,
   type AtomicPlacementIdentity,
   type AtomicPlacementOptions,
   type AtomicPlacementResult,
@@ -1102,18 +1103,22 @@ function isDiscardedAncillary(
     basename.slice(0, basename.length - extension.length),
   );
   const family = comparisonToken(familyName);
-  const directories = segments
-    .slice(0, -1)
-    .map((segment) => segment.toLowerCase());
   const archiveRoot = comparisonToken(segments[0]!);
   const familyArchiveRoot =
     archiveRoot === family || archiveRoot === `${family}complete`;
-  const genericArchiveRoot = ["fonts", "web", "webfonts"].includes(
-    archiveRoot,
-  );
+  const familyDirectories = segments
+    .slice(1, -1)
+    .map(comparisonToken);
+  const firstWebDirectory =
+    familyDirectories[0] === "fonts" ? 1 : 0;
+  const webDirectory = familyDirectories[firstWebDirectory];
+  const webTail = familyDirectories.slice(firstWebDirectory + 1);
   const webLocation =
-    (familyArchiveRoot || genericArchiveRoot) &&
-    (directories.includes("web") || directories.includes("webfonts"));
+    familyArchiveRoot &&
+    (webDirectory === "web" || webDirectory === "webfonts") &&
+    (webTail.length === 0 ||
+      (webTail.length === 1 &&
+        (webTail[0] === "fonts" || webTail[0] === "css")));
   const familyRootReadme =
     segments.length === 2 && familyArchiveRoot;
   const knownStyleIdentity = familyStyles.some(
@@ -1137,7 +1142,7 @@ function isDiscardedAncillary(
     return true;
   }
   return (
-    (segments.length === 1 || familyRootReadme || webLocation) &&
+    (familyRootReadme || webLocation) &&
     /^readme(?:[-_ ].*)?\.(?:txt|md)$/i.test(basename) &&
     file.bytes.byteLength <= MAX_NOTICE_BYTES
   );
@@ -1820,6 +1825,13 @@ export async function downloadFont(
         }
         identityBeforePlacement = undefined;
       }
+      const receiptContext = {
+        projectRoot,
+        destinationPath: stage.destinationPath,
+        expectedHash: stage.hash,
+        stageIdentity: stage.identity,
+        preStateIdentity: identityBeforePlacement,
+      };
       let placement: AtomicPlacementResult;
       try {
         placement = await place({
@@ -1831,6 +1843,21 @@ export async function downloadFont(
           maxBytes: stagedValues[index]!.maxBytes,
         });
       } catch (error) {
+        if (error instanceof PlacementError) {
+          const receiptIdentity =
+            await consumeAtomicPlacementReceipt(
+              error.receipt,
+              receiptContext,
+            );
+          if (receiptIdentity !== undefined) {
+            placed.push({
+              path: stage.destinationPath,
+              hash: stage.hash,
+              identity: receiptIdentity,
+            });
+            throw error;
+          }
+        }
         if (
           await destinationChangedDuringPlacement(
             stage.destinationPath,
@@ -1860,10 +1887,9 @@ export async function downloadFont(
       }
       let receiptIdentity: AtomicPlacementIdentity | undefined;
       if (placement.outcome === "placed") {
-        receiptIdentity = verifyAtomicPlacementReceipt(
+        receiptIdentity = await consumeAtomicPlacementReceipt(
           placement.receipt,
-          stage.destinationPath,
-          stage.hash,
+          receiptContext,
         );
         if (receiptIdentity === undefined) {
           if (destinationChanged) throw ambiguousPlacementError();

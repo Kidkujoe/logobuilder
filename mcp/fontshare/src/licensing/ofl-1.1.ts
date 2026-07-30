@@ -145,42 +145,35 @@ if (
 }
 
 const COPYRIGHT_LINE =
-  /^Copyright \(c\) (?<dates><dates>|\d{4}(?:\s*[-–]\s*\d{4})?(?:\s*,\s*\d{4}(?:\s*[-–]\s*\d{4})?)*),? (?<holder>.+) \((?<contact>[^()\r\n]+)\)(?<ending>[,.])$/u;
+  /^Copyright \(c\) (?<dates>\d{4}(?:\s*[-–]\s*\d{4})?),? (?<holder>[^(),:;\r\n]+) \((?<contact>[^(),;\s\r\n]+)\)(?<ending>[,.])$/u;
 const RESERVED_NAME_LINE =
   /^with Reserved Font Name (?<names>.+)\.$/u;
-const CONTROLLED_HOLDER_PLACEHOLDER =
-  /^<(?:additional )?Copyright Holder>$/;
-const CONTROLLED_RESERVED_PLACEHOLDER =
-  /^<(?:additional )?Reserved Font Name>$/;
-const CONFLICTING_PREFACE_TERMS =
-  /(?:\bnon[- ]commercial\b|\b(?:condition|license|licensed|permission|permit|prohibit|redistribut|relicense|restrict|revok)(?:[a-z]*)\b)/iu;
-
-function isControlledHolder(value: string): boolean {
-  return (
-    CONTROLLED_HOLDER_PLACEHOLDER.test(value) ||
-    (value.length <= 300 &&
-      !CONFLICTING_PREFACE_TERMS.test(value) &&
-      /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} &'’.,+/_-]*$/u.test(
-        value,
-      ))
-  );
-}
+const CONTROLLED_NAME =
+  /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} &'’.+/_-]*$/u;
+const CONTROLLED_HOLDER_NAME =
+  /^[\p{L}\p{M}][\p{L}\p{M}\p{N} &'’.+/_-]*$/u;
+const CONTROLLED_EMAIL =
+  /^[A-Z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/iu;
+const QUOTED_RESERVED_NAME = /"([^"\r\n]+)"/gu;
+const KNOWN_SIL_PLACEHOLDER_ENTRIES = new Set([
+  `Copyright (c) <dates>, <Copyright Holder> (<URL|email>),
+with Reserved Font Name <Reserved Font Name>.`,
+  `Copyright (c) <dates>, <additional Copyright Holder> (<URL|email>),
+with Reserved Font Name <additional Reserved Font Name>.`,
+  "Copyright (c) <dates>, <additional Copyright Holder> (<URL|email>).",
+]);
 
 function isControlledContact(value: string): boolean {
-  if (value === "<URL|email>") {
-    return true;
-  }
-  if (
-    /^[^\s@()]+@[^\s@()]+\.[^\s@()]+$/u.test(value)
-  ) {
+  if (CONTROLLED_EMAIL.test(value)) {
     return true;
   }
   try {
     const url = new URL(value);
     return (
-      (url.protocol === "https:" || url.protocol === "http:") &&
+      url.protocol === "https:" &&
       url.username === "" &&
-      url.password === ""
+      url.password === "" &&
+      url.hostname !== ""
     );
   } catch {
     return false;
@@ -188,43 +181,68 @@ function isControlledContact(value: string): boolean {
 }
 
 function isControlledReservedNames(value: string): boolean {
-  if (CONTROLLED_RESERVED_PLACEHOLDER.test(value)) {
-    return true;
-  }
+  const names = [...value.matchAll(QUOTED_RESERVED_NAME)];
   return (
-    value.length <= 500 &&
-    !CONFLICTING_PREFACE_TERMS.test(value) &&
-    /^"[^"\r\n]{1,200}"(?:,\s*"[^"\r\n]{1,200}")*$/u.test(
-      value,
-    )
+    names.length > 0 &&
+    names.map((match) => match[0]).join(", ") === value &&
+    names.every((match) => {
+      const name = match[1] ?? "";
+      return name.length <= 200 && CONTROLLED_NAME.test(name);
+    })
   );
 }
 
 function isCopyrightParagraph(paragraph: string): boolean {
+  if (KNOWN_SIL_PLACEHOLDER_ENTRIES.has(paragraph)) {
+    return true;
+  }
   const lines = paragraph.split("\n");
+  if (lines.length > 2) {
+    return false;
+  }
   const copyright = COPYRIGHT_LINE.exec(lines[0] ?? "");
   if (
     copyright?.groups === undefined ||
-    !isControlledHolder(copyright.groups.holder ?? "") ||
-    !isControlledContact(copyright.groups.contact ?? "") ||
-    CONFLICTING_PREFACE_TERMS.test(lines[0] ?? "")
+    !CONTROLLED_HOLDER_NAME.test(copyright.groups.holder ?? "") ||
+    (copyright.groups.holder ?? "").length > 300 ||
+    !isControlledContact(copyright.groups.contact ?? "")
   ) {
     return false;
   }
-  const reservedNames = lines.slice(1);
-  if (
-    reservedNames.length > 0 &&
-    copyright.groups.ending !== ","
-  ) {
-    return false;
+  const reservedNameLine = lines[1];
+  if (reservedNameLine === undefined) {
+    return copyright.groups.ending === ".";
   }
-  return reservedNames.every((line) => {
-    const reserved = RESERVED_NAME_LINE.exec(line);
-    return (
-      reserved?.groups !== undefined &&
-      isControlledReservedNames(reserved.groups.names ?? "")
-    );
-  });
+  const reserved = RESERVED_NAME_LINE.exec(reservedNameLine);
+  return (
+    copyright.groups.ending === "," &&
+    reserved?.groups !== undefined &&
+    isControlledReservedNames(reserved.groups.names ?? "")
+  );
+}
+
+function isControlledCopyrightSection(section: string): boolean {
+  const lines = section.split("\n");
+  let entries = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (line === "") {
+      continue;
+    }
+    const continuation = lines[index + 1];
+    const entry =
+      continuation?.startsWith("with Reserved Font Name ") === true
+        ? `${line}\n${continuation}`
+        : line;
+    if (!isCopyrightParagraph(entry)) {
+      return false;
+    }
+    if (entry !== line) {
+      index += 1;
+    }
+    entries += 1;
+  }
+  return entries > 0;
 }
 
 function isControlledPreface(preface: string): boolean {
@@ -248,9 +266,7 @@ function isControlledPreface(preface: string): boolean {
   ) {
     return false;
   }
-  return copyrightSection
-    .split(/\n{2,}/)
-    .every(isCopyrightParagraph);
+  return isControlledCopyrightSection(copyrightSection);
 }
 
 export function isCanonicalSilOfl11Document(text: string): boolean {

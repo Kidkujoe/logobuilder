@@ -1,6 +1,7 @@
 import {
   access,
   copyFile,
+  lstat,
   mkdtemp,
   mkdir,
   readFile,
@@ -19,7 +20,12 @@ import {
   fontPackagingPolicy,
   validateFontSemantics,
 } from "../../src/downloads/download.js";
-import { atomicPlaceNoReplace } from "../../src/downloads/overwrite-safety.js";
+import {
+  PlacementError,
+  atomicPlaceNoReplace,
+  consumeAtomicPlacementReceipt,
+} from "../../src/downloads/overwrite-safety.js";
+import { sha256 } from "../../src/downloads/font-safety.js";
 import { FontshareError } from "../../src/errors.js";
 import {
   SIL_OFL_1_1_BODY,
@@ -1205,53 +1211,53 @@ describe("downloadFont extraction and placement", () => {
     ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
-  it("discards bounded family web ancillary files without installing or interpreting them", async () => {
+  it.each([
+    {
+      label: "generic Fonts/WEB EOT",
+      entry: {
+        name: "Fonts/WEB/Satoshi-Regular.eot",
+        bytes: new Uint8Array([0x4c, 0x50, 0x00, 0x00]),
+      },
+    },
+    {
+      label: "generic Fonts/Other/WEB CSS",
+      entry: {
+        name: "Fonts/Other/WEB/Satoshi.css",
+        bytes: new TextEncoder().encode("/* untrusted */"),
+      },
+    },
+    {
+      label: "generic Fonts/WEB README",
+      entry: {
+        name: "Fonts/WEB/README.md",
+        bytes: new TextEncoder().encode("Untrusted documentation."),
+      },
+    },
+    {
+      label: "archive-root README",
+      entry: {
+        name: "README.md",
+        bytes: new TextEncoder().encode("Untrusted documentation."),
+      },
+    },
+  ])("rejects a non-family-bound $label", async ({ entry }) => {
     const projectRoot = await projectDirectory();
-    const result = await downloadFont(
-      {
-        family: family(),
-        styleIds: ["satoshi-regular"],
-        projectRoot,
-        licenseAcknowledgement: "OFL",
-        signal: new AbortController().signal,
-      },
-      {
-        fetch: async () =>
-          archiveResponse(
-            regularArchive(validTtf(), [
-              {
-                name: "Fonts/WEB/Satoshi-Regular.eot",
-                bytes: new Uint8Array([0x4c, 0x50, 0x00, 0x00]),
-              },
-              {
-                name: "Fonts/WEB/Satoshi.css",
-                bytes: new TextEncoder().encode(
-                  '@import "https://evil.example/fonts.css"; @font-face { src: url("https://evil.example/font.woff2"); }',
-                ),
-              },
-              {
-                name: "Fonts/WEB/README.md",
-                bytes: new TextEncoder().encode(
-                  "Redacted family archive instructions.",
-                ),
-              },
-            ]),
-          ),
-        clock: () => new Date("2026-07-30T09:00:00.000Z"),
-      },
-    );
-
-    expect(result.files.map((file) => file.relativePath)).toEqual([
-      "Satoshi-Regular.ttf",
-    ]);
-    for (const name of [
-      "Satoshi-Regular.eot",
-      "Satoshi.css",
-      "README.md",
-    ]) {
-      await expect(access(path.join(result.destination, name))).rejects
-        .toMatchObject({ code: "ENOENT" });
-    }
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(regularArchive(validTtf(), [entry])),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
   });
 
   it("accepts the redacted nested manifest layout used by official Fontshare archives", async () => {
@@ -2705,6 +2711,116 @@ describe("downloadFont extraction and placement", () => {
     );
   });
 
+  it("rolls back a publication proved by an authentic placement error receipt", async () => {
+    const projectRoot = await projectDirectory();
+    let publishedDestination = "";
+    const place: typeof atomicPlaceNoReplace = async (options) => {
+      const result = await atomicPlaceNoReplace(options);
+      if (result.outcome === "placed") {
+        publishedDestination = options.destinationPath;
+        throw new PlacementError(
+          new FontshareError(
+            "DOWNLOAD_BLOCKED",
+            "Injected post-publication validation failure.",
+          ),
+          result.receipt,
+        );
+      }
+      return result;
+    };
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(regularArchive()),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          place,
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    await expect(access(publishedDestination)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it.each(["wrong-destination", "replay"] as const)(
+    "rejects a %s authentic receipt without deleting a pre-existing destination",
+    async (receiptState) => {
+      const projectRoot = await projectDirectory();
+      const destination = await familyDirectoryForTest(
+        projectRoot,
+        "satoshi",
+      );
+      const preExistingDestination = path.join(
+        destination,
+        "Satoshi-Regular.ttf",
+      );
+      const preExistingBytes = validTtf();
+      await writeFile(preExistingDestination, preExistingBytes);
+
+      const capabilityStage = path.join(destination, ".capability.stage");
+      const capabilityDestination = path.join(
+        destination,
+        "capability.ttf",
+      );
+      await writeFile(capabilityStage, preExistingBytes);
+      const capabilityStageIdentity = await lstat(capabilityStage);
+      const capabilityResult = await atomicPlaceNoReplace({
+        projectRoot,
+        stagedPath: capabilityStage,
+        destinationPath: capabilityDestination,
+        expectedHash: sha256(preExistingBytes),
+        signal: new AbortController().signal,
+      });
+      if (capabilityResult.outcome !== "placed") {
+        throw new Error("Expected an authentic placement receipt");
+      }
+      if (receiptState === "replay") {
+        await consumeAtomicPlacementReceipt(
+          capabilityResult.receipt,
+          {
+            projectRoot,
+            destinationPath: capabilityDestination,
+            expectedHash: sha256(preExistingBytes),
+            stageIdentity: capabilityStageIdentity,
+            preStateIdentity: undefined,
+          },
+        );
+      }
+      const place: typeof atomicPlaceNoReplace = async () => ({
+        outcome: "placed",
+        receipt: capabilityResult.receipt,
+      });
+
+      await expect(
+        downloadFont(
+          {
+            family: family(),
+            styleIds: ["satoshi-regular"],
+            projectRoot,
+            licenseAcknowledgement: "OFL",
+            signal: new AbortController().signal,
+          },
+          {
+            fetch: async () => archiveResponse(regularArchive()),
+            clock: () => new Date("2026-07-30T09:00:00.000Z"),
+            place,
+          },
+        ),
+      ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+      await expect(readFile(preExistingDestination)).resolves.toEqual(
+        Buffer.from(preExistingBytes),
+      );
+    },
+  );
+
   it("preserves an injected hard-link publication that omits its ownership receipt", async () => {
     const projectRoot = await projectDirectory();
     let firstDestination = "";
@@ -2793,7 +2909,7 @@ describe("downloadFont extraction and placement", () => {
     },
   );
 
-  it("owns and rolls back a stage linked after a preexisting destination is removed", async () => {
+  it("preserves a publication whose receipt pre-state does not match the caller attempt", async () => {
     const projectRoot = await projectDirectory();
     const destination = await familyDirectoryForTest(
       projectRoot,
@@ -2829,8 +2945,15 @@ describe("downloadFont extraction and placement", () => {
           place,
         },
       ),
-    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
-    await expect(access(fontPath)).rejects.toMatchObject({ code: "ENOENT" });
+    ).rejects.toEqual(
+      expect.objectContaining({
+        code: "DOWNLOAD_BLOCKED",
+        message: expect.stringMatching(/cleanup warning/i),
+      }),
+    );
+    await expect(readFile(fontPath)).resolves.toEqual(
+      Buffer.from(validTtf()),
+    );
   });
 
   it("fails the final commit sweep when a later placement mutates an earlier font", async () => {
@@ -3185,6 +3308,26 @@ describe("font packaging policy", () => {
     ).toBe(true);
   });
 
+  it("accepts multiple controlled copyright entries on separate lines", () => {
+    const multipleHolderNotice = REAL_HOLDER_OFL_NOTICE.replace(
+      "Copyright (c) 2017",
+      "Copyright (c) 2015 First Project Authors (first@example.test).\nCopyright (c) 2017",
+    );
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          { sourceName: "OFL.txt", text: multipleHolderNotice },
+        ],
+      }).includeBinaries,
+    ).toBe(true);
+  });
+
   it("normalizes OFL Unicode, line endings, and trailing whitespace", () => {
     const portableDocument =
       `\uFEFF${REAL_HOLDER_OFL_NOTICE.replace(
@@ -3258,6 +3401,56 @@ describe("font packaging policy", () => {
       ),
     },
   ])("rejects conflicting terms smuggled into an OFL $label", ({ notice }) => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [{ sourceName: "OFL.txt", text: notice }],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+
+  it.each([
+    {
+      label: "comma-delimited holder condition",
+      notice: REAL_HOLDER_OFL_NOTICE.replace(
+        "The Satoshi Project Authors",
+        "The Satoshi Project Authors, personal use only",
+      ),
+    },
+    {
+      label: "condition disguised as a reserved name",
+      notice: REAL_HOLDER_OFL_NOTICE.replace(
+        '"Satoshi"',
+        '"Satoshi, personal use only"',
+      ),
+    },
+    {
+      label: "non-HTTPS contact URL",
+      notice: REAL_HOLDER_OFL_NOTICE.replace(
+        "https://example.test/satoshi",
+        "http://example.test/satoshi",
+      ),
+    },
+    {
+      label: "comma-delimited contact condition",
+      notice: REAL_HOLDER_OFL_NOTICE.replace(
+        "https://example.test/satoshi",
+        "authors@example.test,personal-use-only",
+      ),
+    },
+    {
+      label: "comma-separated copyright years",
+      notice: REAL_HOLDER_OFL_NOTICE.replace(
+        "2017",
+        "2017, 2019",
+      ),
+    },
+  ])("rejects an OFL preface with a non-controlled $label", ({ notice }) => {
     expect(
       fontPackagingPolicy({
         familyId: "satoshi",
