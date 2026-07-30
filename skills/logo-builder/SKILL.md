@@ -72,9 +72,10 @@ When category saturation or collision screening would benefit from a broad brand
 `references/brand-corpus.md`. Use corpus marks as comparison evidence only, never as source
 geometry or a substitute for trademark clearance.
 
-When selecting or licensing typography, read `references/fontshare.md`. Use a connected
-Fontshare MCP when available; otherwise use Fontshare's official site. Do not invent MCP tools
-or proxy restricted font files.
+When selecting or licensing typography, read `references/fontshare.md`. Use the bundled
+Fontshare MCP when its ten tools are connected; otherwise use Fontshare's official site. Search,
+recommend, compare, and inspect licensing before any explicit download. Do not invent MCP tools,
+silently download files, or proxy restricted font binaries.
 
 ## Phase 1: Brand brief
 
@@ -242,9 +243,12 @@ Treat model output as exploration, not authority. Never accept its wordmark, ker
 faux-vector edges, or presentation board as final. Redraw the chosen geometry and typeset the
 wordmark from a real font. Reject generated work that misses the brief before showing it.
 
-Acquire fonts only through their official Fontshare embed/download flow. Shape wordmarks with a
+Acquire fonts only through the bundled evidence-checked Fontshare download tool or Fontshare's
+official download flow. An MCP download requires explicit user acknowledgement of the
+family-specific licence and writes local provenance. Shape wordmarks with a
 real shaping engine before outlining. Preserve the applicable licence and provenance record;
-never include a restricted font binary in the logo pack.
+never include an ITF FFL or otherwise restricted font binary in the logo pack. OFL binaries may
+be packaged only with their complete validated copyright and licence notice.
 
 ### The visual QA loop (both paths, mandatory)
 

@@ -3,17 +3,33 @@
 Use [Fontshare](https://www.fontshare.com/) to discover and evaluate typefaces after the brand
 brief is approved.
 
-## Routing
+## Connected workflow
 
-- If a Fontshare MCP is connected, inspect its actual schemas and use only callable tools.
+- If the bundled Fontshare MCP is connected, inspect its actual schemas and use only callable tools.
 - Otherwise browse Fontshare's official site and family/licence pages.
-- Do not rely on undocumented internal API endpoints for a production dependency without
-  Fontshare's permission. Never claim an MCP is connected without verifying it.
+- The MCP treats Fontshare's undocumented catalogue API as best-effort. Schema drift fails
+  closed and falls back to official links or incomplete-evidence warnings.
+- Never claim the MCP is connected without listing its tools successfully.
 
-An eventual Fontshare MCP should expose read-oriented operations equivalent to:
+The bundled MCP exposes:
 `search_fonts`, `get_font_family`, `recommend_fonts`, `recommend_pairings`, `compare_fonts`,
-`get_license`, `get_embed_code`, `render_specimen`, and `open_download_page`. Font downloads
-must remain an official-site action.
+`get_font_license`, `get_embed_code`, `render_specimen`, `download_font`, and
+`list_downloaded_fonts`.
+
+Use them in this order:
+
+1. Complete website recon and approve `brand-brief.md`.
+2. Search and rank typefaces against explicit traits, scripts, languages, use cases, and
+   packaging preference.
+3. Inspect the family-specific licence before selecting a production candidate.
+4. Compare a small shortlist using the actual brand wordmark.
+5. Download only after the user explicitly requests it and acknowledges the returned licence
+   class.
+6. Render specimens from the validated local font.
+7. Record the selected file hash, source, licence, and packaging constraint.
+
+Read-only discovery never downloads a font. Pairings may return an explicit unsupported-provider
+error when Fontshare exposes no working official pairing route.
 
 ## Selection artifact
 
@@ -40,3 +56,23 @@ Licence. Confirm the family-specific licence rather than assuming every font is 
 
 Record the retrieval date and font-file hash when a file is lawfully downloaded. Shape the final
 wordmark with HarfBuzz (or an equivalent shaping engine), then convert it to outlines.
+
+## Local files and export
+
+The default local location is:
+
+`<project>/.fonts/fontshare/<family>/`
+
+Each completed download includes `provenance.json` and `license.json`. Inventory checks recompute
+file hashes and report modified, missing, malformed, or linked files. Do not edit those records by
+hand.
+
+- OFL binaries may enter a deliverable only when the complete validated copyright and SIL OFL
+  notice accompanies them.
+- ITF FFL binaries stay local and must be excluded from logo delivery archives.
+- An ambiguous licence blocks download.
+- A local specimen is not trademark clearance and does not prove that a typeface is distinctive
+  enough for a wordmark.
+
+The MCP does not upload brand briefs, specimen text, or project assets and does not emit
+telemetry.
