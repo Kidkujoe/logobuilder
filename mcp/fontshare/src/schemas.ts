@@ -349,6 +349,7 @@ export const FontRecommendationSchema = z
     scores: RecommendationScoresSchema,
     rationale: z.array(normalizedText),
     risks: z.array(normalizedText),
+    packagingWarning: normalizedText.optional(),
   })
   .strict();
 
@@ -386,6 +387,25 @@ export const RecommendPairingsResultSchema = z
   })
   .strict();
 
+const ComparisonWeightRangeSchema = z
+  .tuple([
+    z.number().int().min(1).max(1000),
+    z.number().int().min(1).max(1000),
+  ])
+  .refine(([minimum, maximum]) => minimum <= maximum, {
+    message: "weight range must satisfy minimum <= maximum",
+  });
+
+export const NormalizedComparisonAttributesSchema = z
+  .object({
+    classification: normalizedText.nullable(),
+    weightRange: ComparisonWeightRangeSchema.nullable(),
+    styleCount: z.number().int().nonnegative(),
+    scripts: z.array(normalizedText),
+    languages: z.array(normalizedText),
+  })
+  .strict();
+
 export const FontComparisonSchema = z
   .object({
     family: FontSummarySchema,
@@ -393,6 +413,8 @@ export const FontComparisonSchema = z
     strengths: z.array(normalizedText),
     risks: z.array(normalizedText),
     unresolvedFields: z.array(normalizedText),
+    normalizedAttributes: NormalizedComparisonAttributesSchema.optional(),
+    licensingDifference: normalizedText.optional(),
   })
   .strict();
 
@@ -550,6 +572,9 @@ export type RecommendPairingsResult = z.infer<
   typeof RecommendPairingsResultSchema
 >;
 export type FontComparison = z.infer<typeof FontComparisonSchema>;
+export type NormalizedComparisonAttributes = z.infer<
+  typeof NormalizedComparisonAttributesSchema
+>;
 export type CompareFontsResult = z.infer<typeof CompareFontsResultSchema>;
 export type GetFontLicenseResult = z.infer<
   typeof GetFontLicenseResultSchema
