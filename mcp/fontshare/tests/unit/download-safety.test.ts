@@ -1,12 +1,28 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  vi,
+} from "vitest";
 
 import {
   DEFAULT_ARCHIVE_LIMITS,
+  atomicPlaceNoReplace,
   assertAllowedFontshareUrl,
   assertAllowedRedirect,
   checkNoOverwrite,
@@ -15,8 +31,10 @@ import {
   resolveInsideProject,
   sha256,
   validateArchiveManifest,
+  type AllowedFontshareUrl,
   type ArchiveEntry,
 } from "../../src/downloads/safety.js";
+import { validateRelativeProjectPath } from "../../src/downloads/path-safety.js";
 import { FontshareError } from "../../src/errors.js";
 
 const temporaryDirectories: string[] = [];
@@ -66,10 +84,16 @@ function fakeResponse(
 }
 
 function sfnt(signature: number[], byteLength = 12): Uint8Array {
-  const bytes = new Uint8Array(byteLength);
+  const tableOffset = 28;
+  const structuralLength = Math.max(byteLength, tableOffset + 1);
+  const bytes = new Uint8Array(structuralLength);
   bytes.set(signature);
   bytes[4] = 0;
   bytes[5] = 1;
+  bytes.set(new TextEncoder().encode("test"), 12);
+  const header = new DataView(bytes.buffer);
+  header.setUint32(20, tableOffset);
+  header.setUint32(24, 1);
   return bytes;
 }
 
@@ -78,15 +102,45 @@ function webFont(
   headerBytes: number,
   byteLength = headerBytes,
 ): Uint8Array {
-  const bytes = new Uint8Array(byteLength);
+  if (signature === "wOF2") {
+    const structuralLength = Math.max(byteLength, 51);
+    const bytes = new Uint8Array(structuralLength);
+    bytes.set(new TextEncoder().encode(signature));
+    const header = new DataView(bytes.buffer);
+    header.setUint32(8, structuralLength);
+    header.setUint16(12, 1);
+    header.setUint32(16, 32);
+    header.setUint32(20, 1);
+    bytes[48] = 0;
+    bytes[49] = 1;
+    bytes[50] = 1;
+    return bytes;
+  }
+  const tableOffset = 64;
+  const structuralLength = Math.max(byteLength, tableOffset + 1);
+  const bytes = new Uint8Array(structuralLength);
   bytes.set(new TextEncoder().encode(signature));
-  new DataView(bytes.buffer).setUint32(8, byteLength);
-  new DataView(bytes.buffer).setUint16(12, 1);
-  new DataView(bytes.buffer).setUint32(16, 12);
+  const header = new DataView(bytes.buffer);
+  header.setUint32(8, structuralLength);
+  header.setUint16(12, 1);
+  header.setUint32(16, 32);
+  bytes.set(new TextEncoder().encode("test"), 44);
+  header.setUint32(48, tableOffset);
+  header.setUint32(52, 1);
+  header.setUint32(56, 1);
   return bytes;
 }
 
 describe("resolveInsideProject", () => {
+  it("returns a stable error for malformed runtime path input", async () => {
+    await expect(
+      resolveInsideProject(
+        42 as unknown as string,
+        path.join("fonts", "safe.ttf"),
+      ),
+    ).rejects.toEqual(expectCode("UNSAFE_PATH"));
+  });
+
   it("requires an explicit absolute, already-resolved project root", async () => {
     await expect(
       resolveInsideProject("relative/project", "fonts/safe.ttf"),
@@ -102,27 +156,35 @@ describe("resolveInsideProject", () => {
     ).rejects.toEqual(expectCode("UNSAFE_PATH"));
   });
 
-  it("resolves POSIX paths and preserves the caller-visible provenance", async () => {
+  it("resolves from an existing canonical root and preserves provenance", async () => {
+    const project = await temporaryDirectory();
     await expect(
-      resolveInsideProject("/srv/project", "fonts/safe.ttf"),
+      resolveInsideProject(project, path.join("fonts", "safe.ttf")),
     ).resolves.toEqual({
-      absolutePath: "/srv/project/fonts/safe.ttf",
-      originalPath: "fonts/safe.ttf",
-      relativePath: "fonts/safe.ttf",
+      absolutePath: path.join(project, "fonts", "safe.ttf"),
+      originalPath: path.join("fonts", "safe.ttf"),
+      relativePath: path.join("fonts", "safe.ttf"),
     });
   });
 
-  it("resolves Windows paths even when tested on another host", async () => {
+  it("rejects a missing project root instead of treating lexical containment as canonical", async () => {
+    const parent = await temporaryDirectory();
+    const missing = path.join(parent, "missing");
     await expect(
-      resolveInsideProject(
-        String.raw`C:\workspace\project`,
-        String.raw`fonts\safe.ttf`,
-      ),
-    ).resolves.toEqual({
-      absolutePath: String.raw`C:\workspace\project\fonts\safe.ttf`,
-      originalPath: String.raw`fonts\safe.ttf`,
-      relativePath: String.raw`fonts\safe.ttf`,
-    });
+      resolveInsideProject(missing, path.join("fonts", "safe.ttf")),
+    ).rejects.toEqual(expectCode("UNSAFE_PATH"));
+  });
+
+  it("rejects a symlink project root because the caller did not supply its canonical path", async () => {
+    const parent = await temporaryDirectory();
+    const canonical = path.join(parent, "canonical");
+    const linked = path.join(parent, "linked");
+    await mkdir(canonical);
+    await symlink(canonical, linked, "junction");
+
+    await expect(
+      resolveInsideProject(linked, path.join("fonts", "safe.ttf")),
+    ).rejects.toEqual(expectCode("UNSAFE_PATH"));
   });
 
   it.each([
@@ -173,7 +235,8 @@ describe("resolveInsideProject", () => {
 
   it("does not expose rejected paths through public error details", async () => {
     const secret = "../private/token-font.ttf";
-    const error = await resolveInsideProject("/srv/project", secret).catch(
+    const project = await temporaryDirectory();
+    const error = await resolveInsideProject(project, secret).catch(
       (caught: unknown) => caught,
     );
 
@@ -182,15 +245,40 @@ describe("resolveInsideProject", () => {
       secret,
     );
   });
+
+  it.each([
+    String.raw`\\.\PIPE\private`,
+    String.raw`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\secret`,
+    String.raw`fonts\safe.ttf:private`,
+    String.raw`CON`,
+    String.raw`con.ttf`,
+    String.raw`fonts\PRN.log`,
+    String.raw`fonts\COM1.ttf`,
+    String.raw`fonts\LPT9`,
+    String.raw`fonts\safe.ttf.`,
+    String.raw`fonts\safe.ttf `,
+    "fonts/CON.ttf",
+    "fonts/safe.ttf.",
+  ])("rejects Windows namespaces and aliasing path %j", (candidate) => {
+    expect(() =>
+      validateRelativeProjectPath(path.win32, candidate),
+    ).toThrow(
+      expectCode("UNSAFE_PATH"),
+    );
+  });
 });
 
 describe("Fontshare download URL policy", () => {
   it("accepts only the exact official family download route", () => {
-    expect(
-      assertAllowedFontshareUrl(
-        "https://api.fontshare.com/v2/fonts/download/satoshi",
-      ).href,
-    ).toBe("https://api.fontshare.com/v2/fonts/download/satoshi");
+    const approved = assertAllowedFontshareUrl(
+      "https://api.fontshare.com/v2/fonts/download/satoshi",
+    );
+    expect(approved).toBe(
+      "https://api.fontshare.com/v2/fonts/download/satoshi",
+    );
+    expect(typeof approved).toBe("string");
+    expectTypeOf(approved).toEqualTypeOf<AllowedFontshareUrl>();
+    expectTypeOf(approved).toMatchTypeOf<string>();
   });
 
   it.each([
@@ -240,21 +328,20 @@ describe("Fontshare download URL policy", () => {
       "https://api.fontshare.com/v2/fonts/download/satoshi";
     const policy = vi.fn(() => true);
 
-    expect(assertAllowedRedirect(current, current, policy).href).toBe(current);
+    expect(assertAllowedRedirect(current, current, policy)).toBe(current);
     expect(policy).toHaveBeenCalledOnce();
   });
 
-  it("revalidates a redirect target after the caller policy inspects it", () => {
+  it("gives redirect policies immutable canonical string values", () => {
     const current =
       "https://api.fontshare.com/v2/fonts/download/satoshi";
-    const policy = vi.fn((_source: Readonly<URL>, target: Readonly<URL>) => {
-      (target as URL).hostname = "private.example";
+    const policy = vi.fn((source: string, target: string) => {
+      expect(typeof source).toBe("string");
+      expect(typeof target).toBe("string");
       return true;
     });
 
-    expect(() => assertAllowedRedirect(current, current, policy)).toThrow(
-      expectCode("DOWNLOAD_BLOCKED"),
-    );
+    expect(assertAllowedRedirect(current, current, policy)).toBe(current);
   });
 
   it("turns redirect policy failures into a stable redacted error", () => {
@@ -383,6 +470,56 @@ describe("readLimitedBody", () => {
     );
     expect(cancel).toHaveBeenCalledOnce();
   });
+
+  it("does not await a cancellation promise that never settles", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => undefined));
+    const releaseLock = vi.fn();
+    const response = {
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => ({
+            done: false as const,
+            value: new Uint8Array(5),
+          }),
+          cancel,
+          releaseLock,
+        }),
+      },
+    } as unknown as Response;
+
+    await expect(readLimitedBody(response, 4)).rejects.toEqual(
+      expectCode("DOWNLOAD_BLOCKED"),
+    );
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(releaseLock).toHaveBeenCalledOnce();
+  }, 250);
+
+  it("does not let releaseLock failures mask a stable body error", async () => {
+    const cancel = vi.fn(async () => undefined);
+    const response = {
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => {
+            throw new Error("private read failure");
+          },
+          cancel,
+          releaseLock: () => {
+            throw new Error("private release failure");
+          },
+        }),
+      },
+    } as unknown as Response;
+
+    const error = await readLimitedBody(response, 4).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    expect(JSON.stringify((error as FontshareError).toJSON())).not.toContain(
+      "private release failure",
+    );
+  });
 });
 
 describe("font binary validation", () => {
@@ -398,12 +535,12 @@ describe("font binary validation", () => {
 
   it("accepts a valid binary exactly at the configured size boundary", () => {
     const bytes = sfnt([0x00, 0x01, 0x00, 0x00], 20);
-    expect(detectFontFormat(bytes, 20)).toBe("ttf");
+    expect(detectFontFormat(bytes, bytes.byteLength)).toBe("ttf");
   });
 
   it("rejects a valid-signature binary above the configured size boundary", () => {
     const bytes = sfnt([0x00, 0x01, 0x00, 0x00], 21);
-    expect(() => detectFontFormat(bytes, 20)).toThrow(
+    expect(() => detectFontFormat(bytes, bytes.byteLength - 1)).toThrow(
       expectCode("DOWNLOAD_BLOCKED"),
     );
   });
@@ -412,12 +549,68 @@ describe("font binary validation", () => {
     new Uint8Array(),
     new TextEncoder().encode("not-a-font"),
     new TextEncoder().encode("OTTO"),
+    sfnt([0x00, 0x01, 0x00, 0x00]).slice(0, 12),
+    webFont("wOFF", 44).slice(0, 44),
+    webFont("wOF2", 48).slice(0, 48),
     webFont("wOFF", 44).map((byte, index) => (index === 11 ? byte + 1 : byte)),
   ])("rejects truncated, forged, or unsupported content", (bytes) => {
     expect(() => detectFontFormat(bytes)).toThrow(
       expectCode("UNSUPPORTED_FONT_FORMAT"),
     );
   });
+
+  it("rejects SFNT table ranges that overlap", () => {
+    const bytes = new Uint8Array(46);
+    bytes.set([0x00, 0x01, 0x00, 0x00]);
+    const header = new DataView(bytes.buffer);
+    header.setUint16(4, 2);
+    bytes.set(new TextEncoder().encode("one1"), 12);
+    header.setUint32(20, 44);
+    header.setUint32(24, 2);
+    bytes.set(new TextEncoder().encode("two2"), 28);
+    header.setUint32(36, 44);
+    header.setUint32(40, 2);
+
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it("rejects WOFF table offsets outside the container", () => {
+    const bytes = webFont("wOFF", 44);
+    new DataView(bytes.buffer).setUint32(48, 0xfffffff0);
+    expect(() => detectFontFormat(bytes)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+
+  it.each([0, 0xffffffff])(
+    "rejects an invalid WOFF2 compressed payload size %i",
+    (compressedSize) => {
+      const bytes = webFont("wOF2", 48);
+      new DataView(bytes.buffer).setUint32(20, compressedSize);
+      expect(() => detectFontFormat(bytes)).toThrow(
+        expectCode("UNSUPPORTED_FONT_FORMAT"),
+      );
+    },
+  );
+
+  it.each([
+    ["wOFF", 44, 32],
+    ["wOF2", 48, 36],
+  ] as const)(
+    "rejects inconsistent %s metadata header fields",
+    (signature, headerBytes, metadataOriginalLengthOffset) => {
+      const bytes = webFont(signature, headerBytes);
+      new DataView(bytes.buffer).setUint32(
+        metadataOriginalLengthOffset,
+        1,
+      );
+      expect(() => detectFontFormat(bytes)).toThrow(
+        expectCode("UNSUPPORTED_FONT_FORMAT"),
+      );
+    },
+  );
 
   it("computes deterministic lowercase SHA-256", () => {
     expect(sha256(new TextEncoder().encode("abc"))).toBe(
@@ -532,15 +725,23 @@ describe("archive manifest validation", () => {
     );
   });
 
+  it("returns a stable error for a malformed archive entry object", () => {
+    const malformed = null as unknown as ArchiveEntry;
+    expect(() => validateArchiveManifest([malformed])).toThrow(
+      expectCode("DOWNLOAD_BLOCKED"),
+    );
+  });
+
   it("accepts an empty regular file and a well-formed directory entry", () => {
-    expect(
-      validateArchiveManifest([
-        file("fonts/", 0, 0),
-        file("fonts/Empty.ttf", 0, 0),
-      ].map((entry, index) =>
-        index === 0 ? { ...entry, kind: "directory" as const } : entry,
-      )),
-    ).toHaveLength(2);
+    const validated = validateArchiveManifest([
+      file("fonts/", 0, 0),
+      file("fonts/Empty.ttf", 0, 0),
+    ].map((entry, index) =>
+      index === 0 ? { ...entry, kind: "directory" as const } : entry,
+    ));
+    expect(validated).toHaveLength(2);
+    expect(Object.isFrozen(validated)).toBe(true);
+    expect(validated.every((entry) => Object.isFrozen(entry))).toBe(true);
   });
 
   it.each([
@@ -627,5 +828,124 @@ describe("no-overwrite checks", () => {
     await expect(
       checkNoOverwrite(destination, sha256(new Uint8Array())),
     ).rejects.toEqual(expectCode("FILE_EXISTS"));
+  });
+
+  it("bounds the bytes hashed during its informational inspection", async () => {
+    const directory = await temporaryDirectory();
+    const destination = path.join(directory, "font.ttf");
+    const bytes = new TextEncoder().encode("too-large");
+    await writeFile(destination, bytes);
+
+    await expect(
+      checkNoOverwrite(destination, sha256(bytes), bytes.byteLength - 1),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+});
+
+describe("atomicPlaceNoReplace", () => {
+  it("atomically places a validated staged file without overwriting", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font bytes");
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+      }),
+    ).resolves.toBe("placed");
+    await expect(readFile(destinationPath)).resolves.toEqual(Buffer.from(bytes));
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("is idempotent for an identical existing destination and consumes the stage", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("same");
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+    await writeFile(destinationPath, bytes);
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+      }),
+    ).resolves.toBe("already-present");
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("never overwrites a different destination and safely consumes the stage", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(parent, ".safe.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const staged = new TextEncoder().encode("new");
+    await mkdir(parent);
+    await writeFile(stagedPath, staged);
+    await writeFile(destinationPath, "existing");
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(staged),
+      }),
+    ).rejects.toEqual(expectCode("FILE_EXISTS"));
+    await expect(readFile(destinationPath, "utf8")).resolves.toBe("existing");
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects a stage outside the destination parent without deleting it", async () => {
+    const project = await temporaryDirectory();
+    const parent = path.join(project, "fonts");
+    const stagedPath = path.join(project, ".outside.stage");
+    const destinationPath = path.join(parent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font");
+    await mkdir(parent);
+    await writeFile(stagedPath, bytes);
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+      }),
+    ).rejects.toEqual(expectCode("UNSAFE_PATH"));
+    await expect(access(stagedPath)).resolves.toBeUndefined();
+  });
+
+  it("rejects a symlinked destination parent without touching its staged file", async () => {
+    const project = await temporaryDirectory();
+    const outside = await temporaryDirectory();
+    const linkedParent = path.join(project, "fonts");
+    const stagedPath = path.join(linkedParent, ".safe.stage");
+    const outsideStage = path.join(outside, ".safe.stage");
+    const destinationPath = path.join(linkedParent, "safe.ttf");
+    const bytes = new TextEncoder().encode("font");
+    await writeFile(outsideStage, bytes);
+    await symlink(outside, linkedParent, "junction");
+
+    await expect(
+      atomicPlaceNoReplace({
+        projectRoot: project,
+        stagedPath,
+        destinationPath,
+        expectedHash: sha256(bytes),
+      }),
+    ).rejects.toEqual(expectCode("UNSAFE_PATH"));
+    await expect(access(outsideStage)).resolves.toBeUndefined();
   });
 });
