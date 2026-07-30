@@ -380,7 +380,31 @@ export const LicensePreferenceSchema = z.enum([
   "local-use-allowed",
 ]);
 
-export const RecommendationScoresSchema = z
+export interface RecommendationScoreComponents {
+  readonly traitFit: number;
+  readonly useCaseFit: number;
+  readonly legibility: number;
+  readonly scriptCoverage: number;
+  readonly licenseFit: number;
+  readonly evidenceCompleteness: number;
+}
+
+export function roundRecommendationScoreTotal(
+  scores: RecommendationScoreComponents,
+): number {
+  const weightedTotal =
+    scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
+    scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
+    scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
+    scores.scriptCoverage *
+      RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
+    scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
+    scores.evidenceCompleteness *
+      RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness;
+  return Math.round((weightedTotal + Number.EPSILON) * 100) / 100;
+}
+
+const RecommendationScoresObjectSchema = z
   .object({
     traitFit: z.number().min(0).max(100),
     useCaseFit: z.number().min(0).max(100),
@@ -390,22 +414,19 @@ export const RecommendationScoresSchema = z
     evidenceCompleteness: z.number().min(0).max(100),
     total: z.number().min(0).max(100),
   })
-  .strict()
-  .superRefine((scores, context) => {
-    const expectedTotal =
-      scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
-      scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
-      scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
-      scores.scriptCoverage *
-        RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
-      scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
-      scores.evidenceCompleteness *
-        RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness;
-    if (Math.abs(scores.total - expectedTotal) > 0.005) {
+  .strict();
+
+export const RecommendationScoresSchema = RecommendationScoresObjectSchema;
+
+export const EngineRecommendationScoresSchema =
+  RecommendationScoresObjectSchema.superRefine((scores, context) => {
+    const expectedTotal = roundRecommendationScoreTotal(scores);
+    if (scores.total !== expectedTotal) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["total"],
-        message: "total must equal the exported weighted component formula",
+        message:
+          "total must exactly equal the rounded exported weighted component formula",
       });
     }
   });
@@ -433,7 +454,7 @@ const prominentLicenseWarning =
 export const EngineFontRecommendationSchema = z
   .object({
     family: FontSummarySchema,
-    scores: RecommendationScoresSchema,
+    scores: EngineRecommendationScoresSchema,
     rationale: z.array(normalizedText).min(1),
     risks: z.array(normalizedText),
     packagingWarning: normalizedText,
@@ -783,6 +804,9 @@ export type SearchFontsResult = z.infer<typeof SearchFontsResultSchema>;
 export type GetFontFamilyResult = z.infer<typeof GetFontFamilyResultSchema>;
 export type RecommendationScores = z.infer<
   typeof RecommendationScoresSchema
+>;
+export type EngineRecommendationScores = z.infer<
+  typeof EngineRecommendationScoresSchema
 >;
 export type LicensePreference = z.infer<typeof LicensePreferenceSchema>;
 export type FontRecommendation = z.infer<typeof FontRecommendationSchema>;

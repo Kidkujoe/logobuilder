@@ -1,11 +1,10 @@
 import {
-  RECOMMENDATION_SCORE_WEIGHTS,
+  roundRecommendationScoreTotal,
   type LicensePreference,
   type FontComparison,
   type FontPairing,
   type FontRecommendation,
   type FontSummary,
-  type RecommendationScores,
 } from "../schemas.js";
 
 export interface RecommendationBrief {
@@ -371,19 +370,6 @@ function evidenceScore(family: FontSummary): number {
   return (present / evidence.length) * 100;
 }
 
-function weightedTotal(scores: Omit<RecommendationScores, "total">): number {
-  return clampScore(
-    scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
-      scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
-      scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
-      scores.scriptCoverage *
-        RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
-      scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
-      scores.evidenceCompleteness *
-        RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness,
-  );
-}
-
 function licenseMessages(family: FontSummary): {
   packagingWarning: string;
   risk?: string;
@@ -468,7 +454,10 @@ export function scoreCandidate(
 
   return {
     family,
-    scores: { ...components, total: weightedTotal(components) },
+    scores: {
+      ...components,
+      total: roundRecommendationScoreTotal(components),
+    },
     rationale,
     risks,
     packagingWarning: license.packagingWarning,

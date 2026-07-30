@@ -10,6 +10,7 @@ import {
 import {
   CompareFontsResultSchema,
   EngineCompareFontsResultSchema,
+  EngineRecommendationScoresSchema,
   EngineRecommendFontsResultSchema,
   EngineRecommendPairingsResultSchema,
   LicensePreferenceSchema,
@@ -17,6 +18,7 @@ import {
   RecommendFontsResultSchema,
   RecommendPairingsResultSchema,
   RecommendationScoresSchema,
+  roundRecommendationScoreTotal,
   type FontSummary,
 } from "../../src/schemas.js";
 
@@ -69,16 +71,7 @@ describe("scoreCandidate", () => {
       licenseFit: 0.1,
       evidenceCompleteness: 0.05,
     });
-    expect(scores.total).toBe(
-      scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
-        scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
-        scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
-        scores.scriptCoverage *
-          RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
-        scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
-        scores.evidenceCompleteness *
-          RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness,
-    );
+    expect(scores.total).toBe(roundRecommendationScoreTotal(scores));
   });
 
   it("hard-excludes a candidate missing an explicitly required script or language", () => {
@@ -782,20 +775,29 @@ describe("strict deterministic-engine result contracts", () => {
     },
   });
 
-  it("rejects a total inconsistent with the exported weighted formula", () => {
+  it("keeps legacy totals unconstrained while requiring the exact rounded engine total", () => {
     const scores = scoreCandidate(ofl)!.scores;
 
     expect(RecommendationScoresSchema.safeParse(scores).success).toBe(true);
     expect(
       RecommendationScoresSchema.safeParse({
         ...scores,
-        total: scores.total + 0.004,
+        total: 86,
       }).success,
     ).toBe(true);
+    expect(EngineRecommendationScoresSchema.safeParse(scores).success).toBe(
+      true,
+    );
     expect(
-      RecommendationScoresSchema.safeParse({
+      EngineRecommendationScoresSchema.safeParse({
         ...scores,
-        total: scores.total + 0.01,
+        total: scores.total + 0.001,
+      }).success,
+    ).toBe(false);
+    expect(
+      EngineRecommendationScoresSchema.safeParse({
+        ...scores,
+        total: scores.total + 0.004,
       }).success,
     ).toBe(false);
   });
