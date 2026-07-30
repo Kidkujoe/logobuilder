@@ -10,7 +10,12 @@ import type {
   PairingOptions,
   SearchOptions,
 } from "./providers/fontshare-api.js";
-import type { OfficialSiteProvider } from "./providers/official-site.js";
+import type {
+  OfficialFamilyEvidence,
+  OfficialSiteProvider,
+} from "./providers/official-site.js";
+
+const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export type CatalogueServiceDependencies = Readonly<{
   api: FontshareApiProvider;
@@ -22,28 +27,58 @@ export type CataloguePairingsResult = Readonly<{
   warnings: ProviderWarning[];
 }>;
 
-function apiWarning(error: FontshareError): ProviderWarning {
-  if (error.code === "PROVIDER_SCHEMA_CHANGED") {
-    return {
-      code: "PROVIDER_SCHEMA_CHANGED",
-      message: "The API response schema changed; official-site evidence was used.",
-      provider: "api",
-    };
+type FallbackErrorCode =
+  | "FAMILY_NOT_FOUND"
+  | "PROVIDER_UNAVAILABLE"
+  | "PROVIDER_SCHEMA_CHANGED";
+
+type FallbackError = FontshareError & { code: FallbackErrorCode };
+
+function normalizeFamilySlug(value: string): string {
+  const slug = value.trim().toLowerCase();
+  if (!slugPattern.test(slug)) {
+    throw new TypeError("Family slug must contain letters, numbers, and hyphens");
   }
+  return slug;
+}
+
+function isFallbackError(error: unknown): error is FallbackError {
+  return (
+    error instanceof FontshareError &&
+    (error.code === "FAMILY_NOT_FOUND" ||
+      error.code === "PROVIDER_UNAVAILABLE" ||
+      error.code === "PROVIDER_SCHEMA_CHANGED")
+  );
+}
+
+function apiWarning(error: FallbackError): ProviderWarning {
   return {
-    code: "PROVIDER_UNAVAILABLE",
-    message: "The API was unavailable; official-site evidence was used.",
+    code: error.code,
+    message: FONTSHARE_PUBLIC_MESSAGES[error.code],
     provider: "api",
   };
 }
 
-function isSafeProviderFailure(error: unknown): error is FontshareError {
-  return (
-    error instanceof FontshareError &&
-    (error.code === "PROVIDER_SCHEMA_CHANGED" ||
-      error.code === "PROVIDER_UNAVAILABLE" ||
-      error.code === "FAMILY_NOT_FOUND")
-  );
+function incompleteWarning(
+  evidence: OfficialFamilyEvidence,
+): ProviderWarning {
+  return {
+    code: "INCOMPLETE_EVIDENCE",
+    message:
+      "The official page is actionable but lacks server-rendered family evidence.",
+    provider: "official-site",
+    sourceUrl: evidence.officialUrl,
+    missingFields: evidence.missingFields,
+  };
+}
+
+function disagreementWarning(): ProviderWarning {
+  return {
+    code: "PROVIDER_DISAGREEMENT",
+    message:
+      "The API reported the family absent while the official page exposed family-specific evidence.",
+    provider: "official-site",
+  };
 }
 
 export class CatalogueService {
@@ -60,46 +95,95 @@ export class CatalogueService {
     options: SearchOptions = {},
   ): Promise<SearchFontsResult> {
     const result = await this.#api.search(query, options);
-    return { ...result, warnings: [] };
+    return {
+      families: result.families,
+      total: result.total,
+      warnings: [
+        {
+          code: "INCOMPLETE_EVIDENCE",
+          message:
+            "Search is client-side over the provider's bounded complete catalogue snapshot.",
+          provider: "api",
+          missingFields: ["serverSideQuery"],
+        },
+      ],
+    };
   }
 
   async getPairings(
     familySlug: string,
     options: PairingOptions = {},
   ): Promise<CataloguePairingsResult> {
+    const slug = normalizeFamilySlug(familySlug);
     return {
-      families: await this.#api.getPairings(familySlug, options),
+      families: await this.#api.getPairings(slug, options),
       warnings: [],
     };
   }
 
   async getFamily(familySlug: string): Promise<GetFontFamilyResult> {
+    const slug = normalizeFamilySlug(familySlug);
     try {
       return {
-        family: await this.#api.getFamily(familySlug),
+        family: await this.#api.getFamily(slug),
         warnings: [],
       };
     } catch (apiError) {
-      if (!isSafeProviderFailure(apiError)) {
+      if (!isFallbackError(apiError)) {
         throw apiError;
       }
 
-      const warning = apiWarning(apiError);
       try {
-        const evidence = await this.#officialSite.getFamilyEvidence(familySlug);
-        return { family: evidence.family, warnings: [warning] };
+        const evidence = await this.#officialSite.getFamilyEvidence(slug);
+        const warnings = [apiWarning(apiError)];
+        if (
+          apiError.code === "FAMILY_NOT_FOUND" &&
+          evidence.familyName !== undefined
+        ) {
+          warnings.push(disagreementWarning());
+        }
+        warnings.push(incompleteWarning(evidence));
+        return {
+          officialUrl: evidence.officialUrl,
+          warnings,
+        };
       } catch (siteError) {
-        if (!isSafeProviderFailure(siteError)) {
+        if (!isFallbackError(siteError)) {
           throw siteError;
         }
-        if (siteError.code === "PROVIDER_SCHEMA_CHANGED") {
+
+        if (
+          apiError.code === "FAMILY_NOT_FOUND" &&
+          siteError.code === "FAMILY_NOT_FOUND"
+        ) {
+          throw new FontshareError(
+            "FAMILY_NOT_FOUND",
+            "Both providers established that the family is absent.",
+            { familyId: slug, retryable: false },
+          );
+        }
+
+        if (apiError.code === "PROVIDER_SCHEMA_CHANGED") {
+          throw apiError;
+        }
+        if (
+          apiError.code === "PROVIDER_UNAVAILABLE" &&
+          siteError.code === "FAMILY_NOT_FOUND"
+        ) {
+          throw apiError;
+        }
+        if (
+          apiError.code === "FAMILY_NOT_FOUND" &&
+          siteError.code === "PROVIDER_SCHEMA_CHANGED"
+        ) {
           throw siteError;
         }
+
         throw new FontshareError(
           "PROVIDER_UNAVAILABLE",
-          FONTSHARE_PUBLIC_MESSAGES.PROVIDER_UNAVAILABLE,
+          "Neither provider could establish the requested family.",
           {
-            familyId: familySlug,
+            familyId: slug,
             retryable:
               apiError.details.retryable === true ||
               siteError.details.retryable === true,

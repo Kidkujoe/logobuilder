@@ -138,8 +138,10 @@ export const FontSummarySchema = FontFamilySchema.pick({
   .strict();
 
 export const ProviderWarningCodeSchema = z.enum([
+  "FAMILY_NOT_FOUND",
   "PROVIDER_UNAVAILABLE",
   "PROVIDER_SCHEMA_CHANGED",
+  "PROVIDER_DISAGREEMENT",
   "INCOMPLETE_EVIDENCE",
 ]);
 
@@ -314,10 +316,20 @@ export const SearchFontsResultSchema = z
 
 export const GetFontFamilyResultSchema = z
   .object({
-    family: FontFamilySchema,
+    family: FontFamilySchema.optional(),
+    officialUrl: HttpsUrlSchema.optional(),
     ...warningsField,
   })
-  .strict();
+  .strict()
+  .superRefine((result, context) => {
+    if (result.family === undefined && result.officialUrl === undefined) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["officialUrl"],
+        message: "a family lookup must return a family or an official URL",
+      });
+    }
+  });
 
 export const RecommendationScoresSchema = z
   .object({

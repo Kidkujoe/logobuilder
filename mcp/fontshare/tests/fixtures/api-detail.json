@@ -1,0 +1,58 @@
+{
+  "font": {
+    "axes": [
+      {
+        "name": "wght",
+        "property": "wght",
+        "range_default": 660,
+        "range_left": 300,
+        "range_right": 900
+      }
+    ],
+    "category": "Sans",
+    "features": [
+      {
+        "name": "Alternate Q",
+        "on_by_default": false,
+        "tag": "ss04"
+      }
+    ],
+    "id": "20e9fcdc-1e41-4559-a43d-1ede0adc8896",
+    "license_type": "itf_ffl",
+    "name": "Satoshi",
+    "publisher": {
+      "id": "9abfaf87-6501-455f-8f74-9204db247290",
+      "name": "Indian Type Foundry"
+    },
+    "script": "latin",
+    "slug": "satoshi",
+    "styles": [
+      {
+        "default": false,
+        "file": "//cdn.fontshare.com/wf/TTX2Z3BF3P6Y5BQT3IV2VNOK6FL22KUT/7QYRJOI3JIMYHGY6CH7SOIFRQLZOLNJ6/KFIAZD4RUMEZIYV6FQ3T3GP5PDBDB6JY",
+        "id": "f76802dd-00eb-4073-b8bd-95c3827a1b55",
+        "is_italic": false,
+        "is_variable": false,
+        "weight": {
+          "label": "Regular",
+          "name": "Regular",
+          "number": 400,
+          "weight": 400
+        }
+      },
+      {
+        "default": true,
+        "file": "//cdn.fontshare.com/wf/NWBQYJIM7GCZ5XWD7D26ARB3VDY55ZRT/K63EV2KZIGKLE7RANQ2U42S6SVHU5RJ7/X6XYTKIVDUW7GZTZPZNN4EUM5KH54KHF",
+        "id": "472d820c-e6fb-4042-b165-5fef5b961ab1",
+        "is_italic": false,
+        "is_variable": true,
+        "weight": {
+          "label": "Variable",
+          "name": "Variable",
+          "number": 1,
+          "weight": 0
+        }
+      }
+    ]
+  }
+}

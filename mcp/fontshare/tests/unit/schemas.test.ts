@@ -376,6 +376,42 @@ describe("structured tool-result contracts", () => {
     }
   });
 
+  it("accepts an actionable incomplete family lookup without fabricating a family", () => {
+    const result = GetFontFamilyResultSchema.safeParse({
+      officialUrl: "https://www.fontshare.com/fonts/satoshi",
+      warnings: [
+        {
+          code: "INCOMPLETE_EVIDENCE",
+          message: "The official page lacks server-rendered family evidence.",
+          provider: "official-site",
+          sourceUrl: "https://www.fontshare.com/fonts/satoshi",
+          missingFields: ["familyName", "styles", "license"],
+        },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+  });
+
+  it.each(["FAMILY_NOT_FOUND", "PROVIDER_DISAGREEMENT"])(
+    "accepts %s as a structured provider warning",
+    (code) => {
+      expect(
+        SearchFontsResultSchema.safeParse({
+          families: [],
+          total: 0,
+          warnings: [
+            {
+              code,
+              message: "Provider evidence differs.",
+              provider: "api",
+            },
+          ],
+        }).success,
+      ).toBe(true);
+    },
+  );
+
   it("rejects a pairing whose primary and secondary IDs are identical", () => {
     const result = RecommendPairingsResultSchema.safeParse({
       pairings: [

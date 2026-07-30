@@ -9,38 +9,68 @@ import {
   PROVIDER_TIMEOUT_MS,
   FontshareApiProvider,
   createFontshareApiProviderState,
-  resetFontshareApiProviderState,
 } from "../../src/providers/fontshare-api.js";
 import { OfficialSiteProvider } from "../../src/providers/official-site.js";
 
 const retrievedAt = "2026-07-30T12:34:56.000Z";
 const clock = () => new Date(retrievedAt);
-// API/HTML fixtures are minimal excerpts captured for boundary tests on 2026-07-30.
+// Minimal redacted excerpts of live responses observed 2026-07-30.
 const fixture = (name: string) =>
   readFile(new URL(`../fixtures/${name}`, import.meta.url), "utf8");
 
-function response(
+function responseAt(
+  requestUrl: string,
   body: ConstructorParameters<typeof Response>[0],
-  init: ResponseInit & { url?: string } = {},
+  init: ResponseInit = {},
 ): Response {
-  const { url, ...responseInit } = init;
-  const result = new Response(body, responseInit);
-  if (url !== undefined) {
-    Object.defineProperty(result, "url", { value: url });
-  }
+  const result = new Response(body, init);
+  Object.defineProperty(result, "url", { value: requestUrl });
   return result;
 }
 
-function jsonResponse(body: string, status = 200): Response {
-  return response(body, {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+function jsonAt(
+  requestUrl: string,
+  value: unknown,
+  init: ResponseInit = {},
+): Response {
+  return responseAt(requestUrl, JSON.stringify(value), {
+    ...init,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...Object.fromEntries(new Headers(init.headers).entries()),
+    },
   });
+}
+
+function cancellableResponseAt(
+  requestUrl: string,
+  body: string,
+  init: ResponseInit = {},
+): { response: Response; cancelled: ReturnType<typeof vi.fn> } {
+  const cancelled = vi.fn();
+  const encoded = new TextEncoder().encode(body);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoded);
+    },
+    cancel() {
+      cancelled();
+    },
+  });
+  return {
+    response: responseAt(requestUrl, stream, init),
+    cancelled,
+  };
+}
+
+async function parsedFixture(name: string): Promise<unknown> {
+  return JSON.parse(await fixture(name));
 }
 
 function apiProvider(
   fetchImpl: typeof fetch,
   options: {
+    state?: ReturnType<typeof createFontshareApiProviderState>;
     sleep?: (milliseconds: number) => Promise<void>;
     jitter?: () => number;
   } = {},
@@ -48,7 +78,7 @@ function apiProvider(
   return new FontshareApiProvider({
     fetch: fetchImpl,
     clock,
-    state: createFontshareApiProviderState(),
+    state: options.state ?? createFontshareApiProviderState(),
     sleep: options.sleep ?? (async () => undefined),
     jitter: options.jitter ?? (() => 0),
   });
@@ -58,26 +88,31 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("FontshareApiProvider normalization", () => {
-  it("normalizes strict search data and discards allowed presentation fields", async () => {
-    const provider = apiProvider(async () => jsonResponse(await fixture("api-search.json")));
+describe("FontshareApiProvider observed contracts", () => {
+  it("searches the complete bounded live list locally without sending query parameters", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      expect(url).toBe(`${API_ORIGIN}/v2/fonts`);
+      expect(init).toMatchObject({ redirect: "manual" });
+      return jsonAt(url, await parsedFixture("api-list.json"));
+    });
+    const provider = apiProvider(fetchImpl);
 
-    const result = await provider.search('sat & "oshi"', { limit: 7 });
+    const result = await provider.search("SAT", { limit: 1 });
 
-    expect(result.total).toBe(1);
+    expect(result).toMatchObject({ total: 1, sourceComplete: true });
     expect(result.families).toEqual([
-      {
-        id: "satoshi",
+      expect.objectContaining({
+        id: "20e9fcdc-1e41-4559-a43d-1ede0adc8896",
         name: "Satoshi",
         familyUrl: "https://www.fontshare.com/fonts/satoshi",
-        specimenUrl: "https://www.fontshare.com/fonts/satoshi/specimen",
-        classification: "Geometric Sans",
+        classification: "Sans",
         foundry: "Indian Type Foundry",
-        weights: [300, 400, 500, 700, 900],
-        widths: [5],
-        scripts: ["Latin"],
-        languages: ["English"],
-        styleCount: 10,
+        styleCount: 2,
+        weights: [400],
+        scripts: ["latin"],
+        provider: "api",
+        retrievedAt,
         license: {
           class: "ITF_FFL",
           sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
@@ -86,403 +121,599 @@ describe("FontshareApiProvider normalization", () => {
           evidenceText: "ITF Free Font License",
           retrievedAt,
         },
-        provider: "api",
-        retrievedAt,
-      },
-    ]);
-    expect(result.families[0]).not.toHaveProperty("presentation");
-  });
-
-  it("normalizes family and pairing data into existing contracts", async () => {
-    const familyBody = await fixture("api-family.json");
-    const pairingBody = await fixture("api-pairings.json");
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(familyBody))
-      .mockResolvedValueOnce(jsonResponse(pairingBody));
-    const provider = apiProvider(fetchImpl);
-
-    const family = await provider.getFamily("satoshi");
-    const pairings = await provider.getPairings("satoshi", { limit: 3 });
-
-    expect(family).toMatchObject({
-      id: "satoshi",
-      name: "Satoshi",
-      provider: "api",
-      retrievedAt,
-      styles: [
-        { id: "satoshi-regular", weight: 400, formats: ["woff2"] },
-        { id: "satoshi-bold", weight: 700, formats: ["woff2"] },
-      ],
-    });
-    expect(pairings).toEqual([
-      expect.objectContaining({
-        id: "general-sans",
-        name: "General Sans",
-        styleCount: 12,
-        provider: "api",
-        retrievedAt,
       }),
     ]);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
-  it("uses only internally selected API paths and encodes query values", async () => {
-    const requests: URL[] = [];
-    const provider = apiProvider(async (input) => {
-      requests.push(new URL(String(input)));
-      return jsonResponse(await fixture("api-search.json"));
-    });
-
-    await provider.search("a&limit=999 / b", { limit: 4 });
-
-    expect(API_ORIGIN).toBe("https://api.fontshare.com");
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.origin).toBe(API_ORIGIN);
-    expect(requests[0]?.pathname).toBe("/v2/fonts");
-    expect(requests[0]?.searchParams.get("query")).toBe("a&limit=999 / b");
-    expect(requests[0]?.searchParams.get("limit")).toBe("4");
-  });
-
-  it.each([0, 101, Number.POSITIVE_INFINITY])(
-    "rejects a non-finite search limit of %s without fetching",
-    async (limit) => {
-      const fetchImpl = vi.fn<typeof fetch>();
-      const provider = apiProvider(fetchImpl);
-
-      await expect(provider.search("satoshi", { limit })).rejects.toBeInstanceOf(
-        RangeError,
-      );
-      expect(fetchImpl).not.toHaveBeenCalled();
-    },
-  );
-});
-
-describe("FontshareApiProvider strict transport", () => {
-  it("rejects schema drift, redacts raw data, and opens its circuit", async () => {
-    const secret = "secret-provider-body";
-    const fetchImpl = vi.fn<typeof fetch>(async () =>
-      jsonResponse(JSON.stringify({ data: [{ renamed: secret }], total: 1 })),
+  it("strips unknown nested presentation decoration without opening the circuit", async () => {
+    const payload = (await parsedFixture("api-list.json")) as {
+      fonts: Array<Record<string, unknown>>;
+    };
+    const first = payload.fonts[0] as {
+      publisher: Record<string, unknown>;
+      styles: Array<Record<string, unknown>>;
+    };
+    first.publisher.card_color = "private-decoration";
+    first.styles[0]!.preview = { text: "private-decoration" };
+    const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+      jsonAt(String(input), payload),
     );
-    const state = createFontshareApiProviderState();
-    const provider = new FontshareApiProvider({
-      fetch: fetchImpl,
-      clock,
-      state,
-      sleep: async () => undefined,
-      jitter: () => 0,
-    });
+    const provider = apiProvider(fetchImpl);
 
-    const first = await provider.search("satoshi").catch((error: unknown) => error);
-    const second = await provider.search("general sans").catch((error: unknown) => error);
+    const result = await provider.search("satoshi");
 
-    expect(first).toBeInstanceOf(FontshareError);
-    expect(first).toMatchObject({ code: "PROVIDER_SCHEMA_CHANGED" });
-    expect(JSON.stringify(first)).not.toContain(secret);
-    expect(String((first as Error).message)).not.toContain(secret);
-    expect(second).toMatchObject({ code: "PROVIDER_SCHEMA_CHANGED" });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-
-    resetFontshareApiProviderState(state);
-    await expect(provider.search("reset")).rejects.toMatchObject({
-      code: "PROVIDER_SCHEMA_CHANGED",
-    });
+    expect(result.families[0]).not.toHaveProperty("preview");
+    expect(JSON.stringify(result)).not.toContain("private-decoration");
+    await expect(provider.search("satoshi")).resolves.toMatchObject({ total: 1 });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("accepts only JSON content types and does not retry mismatches", async () => {
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(response("{}", { headers: { "content-type": "text/html" } }));
+  it("rejects a partial catalogue page instead of filtering incomplete data", async () => {
+    const payload = (await parsedFixture("api-list.json")) as Record<string, unknown>;
+    const provider = apiProvider(async (input) =>
+      jsonAt(String(input), {
+        ...payload,
+        count_total: 3,
+        has_more: true,
+      }),
+    );
+
+    await expect(provider.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: "api", retryable: false },
+    });
+  });
+
+  it("resolves a canonical slug to UUID before fetching and binding family detail", async () => {
+    const requested: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      requested.push(url);
+      return url === `${API_ORIGIN}/v2/fonts`
+        ? jsonAt(url, await parsedFixture("api-list.json"))
+        : jsonAt(url, await parsedFixture("api-detail.json"));
+    });
     const provider = apiProvider(fetchImpl);
+
+    const family = await provider.getFamily("satoshi");
+
+    expect(requested).toEqual([
+      `${API_ORIGIN}/v2/fonts`,
+      `${API_ORIGIN}/v2/fonts/20e9fcdc-1e41-4559-a43d-1ede0adc8896`,
+    ]);
+    expect(family).toMatchObject({
+      id: "20e9fcdc-1e41-4559-a43d-1ede0adc8896",
+      name: "Satoshi",
+      familyUrl: "https://www.fontshare.com/fonts/satoshi",
+      styles: [
+        {
+          id: "f76802dd-00eb-4073-b8bd-95c3827a1b55",
+          name: "Regular",
+          weight: 400,
+          slant: "normal",
+          variable: false,
+        },
+        {
+          id: "472d820c-e6fb-4042-b165-5fef5b961ab1",
+          name: "Variable",
+          variable: true,
+        },
+      ],
+      variableAxes: [
+        { tag: "wght", name: "wght", min: 300, default: 660, max: 900 },
+      ],
+      features: ["ss04"],
+      provider: "api",
+      retrievedAt,
+    });
+    expect(family.styles[0]).not.toHaveProperty("downloadUrl");
+  });
+
+  it("normalizes the observed mixed-case upstream slug to the canonical public route", async () => {
+    const list = (await parsedFixture("api-list.json")) as {
+      fonts: Array<Record<string, unknown>>;
+    };
+    const detail = (await parsedFixture("api-detail.json")) as {
+      font: Record<string, unknown>;
+    };
+    list.fonts[0]!.slug = "beVietnam-pro";
+    list.fonts[0]!.name = "Be Vietnam Pro";
+    detail.font.slug = "beVietnam-pro";
+    detail.font.name = "Be Vietnam Pro";
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      return url === `${API_ORIGIN}/v2/fonts`
+        ? jsonAt(url, list)
+        : jsonAt(url, detail);
+    });
+    const provider = apiProvider(fetchImpl);
+
+    await expect(provider.getFamily("bevietnam-pro")).resolves.toMatchObject({
+      name: "Be Vietnam Pro",
+      familyUrl: "https://www.fontshare.com/fonts/bevietnam-pro",
+    });
+  });
+
+  it.each([
+    ["UUID", { id: "b1053935-ce3e-46a0-9eef-a1b74337212c" }],
+    ["slug", { slug: "kihim" }],
+  ])("rejects returned %s identity mismatch as schema drift", async (_field, patch) => {
+    const detail = (await parsedFixture("api-detail.json")) as {
+      font: Record<string, unknown>;
+    };
+    Object.assign(detail.font, patch);
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      return url === `${API_ORIGIN}/v2/fonts`
+        ? jsonAt(url, await parsedFixture("api-list.json"))
+        : jsonAt(url, detail);
+    });
+    const provider = apiProvider(fetchImpl);
+
+    await expect(provider.getFamily("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+  });
+
+  it.each([
+    "http://127.0.0.1/private",
+    "https://example.com/font",
+    "//cdn.fontshare.com.evil.test/wf/A/B/C",
+    "//cdn.fontshare.com/wf/A/B/C?secret=true",
+  ])("rejects a malicious core style URL: %s", async (file) => {
+    const payload = (await parsedFixture("api-list.json")) as {
+      fonts: Array<{ styles: Array<Record<string, unknown>> }>;
+    };
+    payload.fonts[0]!.styles[0]!.file = file;
+    const provider = apiProvider(async (input) => jsonAt(String(input), payload));
 
     await expect(provider.search("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_SCHEMA_CHANGED",
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects a redirect away from the internally selected API URL", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () =>
-      response(await fixture("api-search.json"), {
-        headers: { "content-type": "application/json" },
-        url: `${API_ORIGIN}/v2/unselected-path`,
-      }),
-    );
+  it("requires provider callers to supply a canonical slug", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const provider = apiProvider(fetchImpl);
+
+    await expect(provider.getFamily(" Satoshi? ")).rejects.toBeInstanceOf(TypeError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns controlled unsupported status for unverified pairings without fetching", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const provider = apiProvider(fetchImpl);
+
+    await expect(provider.getPairings("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: "api", retryable: false },
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("FontshareApiProvider transport and circuit", () => {
+  it("uses manual redirects, rejects them, and cancels the intermediate body", async () => {
+    const requestUrl = `${API_ORIGIN}/v2/fonts`;
+    const redirect = cancellableResponseAt(requestUrl, "redirect body", {
+      status: 302,
+      headers: { location: "http://169.254.169.254/latest/meta-data" },
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.redirect).toBe("manual");
+      return redirect.response;
+    });
     const provider = apiProvider(fetchImpl);
 
     await expect(provider.search("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_UNAVAILABLE",
       details: { provider: "api", retryable: false },
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(redirect.cancelled).toHaveBeenCalledOnce();
   });
 
-  it("rejects a response above 2 MiB without exposing its body", async () => {
-    const secret = "never-leak-this";
-    const body = secret.padEnd(MAX_PROVIDER_RESPONSE_BYTES + 1, "x");
-    const provider = apiProvider(async () =>
-      response(body, { headers: { "content-type": "application/json" } }),
-    );
+  it("cancels wrong-content-type and HTTP-error bodies without retrying 4xx", async () => {
+    const url = `${API_ORIGIN}/v2/fonts`;
+    const wrongType = cancellableResponseAt(url, "private html", {
+      headers: { "content-type": "text/html" },
+    });
+    const clientError = cancellableResponseAt(url, "private 400 body", {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+    const wrongProvider = apiProvider(async () => wrongType.response);
+    const fetchImpl = vi.fn<typeof fetch>(async () => clientError.response);
+    const clientProvider = apiProvider(fetchImpl);
 
-    const error = await provider.search("satoshi").catch((caught: unknown) => caught);
-
-    expect(error).toMatchObject({
+    await expect(wrongProvider.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+    await expect(clientProvider.search("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_UNAVAILABLE",
-      details: {
-        provider: "api",
-        maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
-        receivedBytes: MAX_PROVIDER_RESPONSE_BYTES + 1,
+      details: { retryable: false },
+    });
+    expect(wrongType.cancelled).toHaveBeenCalledOnce();
+    expect(clientError.cancelled).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("treats 408 and 429 as transient and caps Retry-After", async () => {
+    const sleeps: number[] = [];
+    const url = `${API_ORIGIN}/v2/fonts`;
+    const timeout = cancellableResponseAt(url, "timeout", {
+      status: 408,
+      headers: { "content-type": "application/json" },
+    });
+    const rateLimited = cancellableResponseAt(url, "rate limited", {
+      status: 429,
+      headers: {
+        "content-type": "application/json",
+        "retry-after": "999",
       },
     });
-    expect(JSON.stringify(error)).not.toContain(secret);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(timeout.response)
+      .mockResolvedValueOnce(rateLimited.response)
+      .mockResolvedValueOnce(jsonAt(url, await parsedFixture("api-list.json")));
+    const provider = apiProvider(fetchImpl, {
+      sleep: async (milliseconds) => {
+        sleeps.push(milliseconds);
+      },
+    });
+
+    await expect(provider.search("satoshi")).resolves.toMatchObject({ total: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(sleeps).toEqual([100, 1_000]);
+    expect(timeout.cancelled).toHaveBeenCalledOnce();
+    expect(rateLimited.cancelled).toHaveBeenCalledOnce();
   });
 
-  it("aborts timed-out requests after about five seconds and bounds retries", async () => {
+  it("cancels a Content-Length oversized API response", async () => {
+    const url = `${API_ORIGIN}/v2/fonts`;
+    const oversized = cancellableResponseAt(url, "small body", {
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(MAX_PROVIDER_RESPONSE_BYTES + 1),
+      },
+    });
+    const provider = apiProvider(async () => oversized.response);
+
+    await expect(provider.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { maxBytes: MAX_PROVIDER_RESPONSE_BYTES },
+    });
+    expect(oversized.cancelled).toHaveBeenCalledOnce();
+  });
+
+  it("bounds all timeout attempts under the operation deadline", async () => {
     vi.useFakeTimers();
     const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener(
           "abort",
-          () => reject(new DOMException("request body secret", "AbortError")),
+          () => reject(new DOMException("private timeout", "AbortError")),
           { once: true },
         );
       });
     });
     const provider = apiProvider(fetchImpl);
-
     const rejection = expect(provider.search("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_UNAVAILABLE",
-      details: { provider: "api", retryable: true },
+      details: { retryable: true },
     });
-    await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS * 3);
 
+    await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS);
     await rejection;
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
-  it("retries transient responses with injected backoff and jitter", async () => {
-    const sleeps: number[] = [];
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse("busy", 500))
-      .mockResolvedValueOnce(jsonResponse(await fixture("api-search.json")));
-    const provider = apiProvider(fetchImpl, {
-      sleep: async (milliseconds) => {
-        sleeps.push(milliseconds);
-      },
-      jitter: () => 7,
+  it("prevents a concurrent valid response from publishing after schema drift", async () => {
+    const state = createFontshareApiProviderState();
+    let releaseValid!: (response: Response) => void;
+    const valid = new Promise<Response>((resolve) => {
+      releaseValid = resolve;
     });
-
-    await expect(provider.search("satoshi")).resolves.toMatchObject({ total: 1 });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(sleeps).toEqual([107]);
-  });
-
-  it.each([400, 404])("does not retry HTTP %s", async (status) => {
+    const url = `${API_ORIGIN}/v2/fonts`;
     const fetchImpl = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse("client-body-secret", status));
-    const provider = apiProvider(fetchImpl);
+      .mockImplementationOnce(async () => valid)
+      .mockResolvedValueOnce(jsonAt(url, { renamed: true }));
+    const provider = apiProvider(fetchImpl, { state });
 
-    const error = await provider.getFamily("satoshi").catch((caught: unknown) => caught);
+    const pendingValid = provider.search("satoshi");
+    await expect(provider.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+    releaseValid(jsonAt(url, await parsedFixture("api-list.json")));
+    await expect(pendingValid).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
 
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(error).toBeInstanceOf(FontshareError);
-    expect(JSON.stringify(error)).not.toContain("client-body-secret");
+  it("rechecks circuit generation after sleep before retrying", async () => {
+    const state = createFontshareApiProviderState();
+    let releaseSleep!: () => void;
+    const sleeping = new Promise<void>((resolve) => {
+      releaseSleep = resolve;
+    });
+    const url = `${API_ORIGIN}/v2/fonts`;
+    const transientFetch = vi.fn<typeof fetch>(async () =>
+      responseAt(url, "busy", {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const transient = apiProvider(transientFetch, {
+      state,
+      sleep: async () => sleeping,
+    });
+    const drift = apiProvider(
+      async () => jsonAt(url, { renamed: true }),
+      { state },
+    );
+
+    const pending = transient.search("satoshi");
+    await Promise.resolve();
+    await expect(drift.search("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+    releaseSleep();
+    await expect(pending).rejects.toMatchObject({
+      code: "PROVIDER_SCHEMA_CHANGED",
+    });
+    expect(transientFetch).toHaveBeenCalledOnce();
   });
 });
 
-describe("OfficialSiteProvider evidence extraction", () => {
-  it("extracts only explicit trusted canonical, license, specimen, embed, and download evidence", async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-      response(await fixture("family-page.html"), {
-        headers: { "content-type": "text/html; charset=utf-8" },
-        url: "https://www.fontshare.com/fonts/satoshi",
-      }),
-    );
-    const provider = new OfficialSiteProvider({ fetch: fetchImpl, clock });
+describe("OfficialSiteProvider manual redirects and evidence", () => {
+  it("returns the official action URL and explicit missing fields for the live generic shell", async () => {
+    const url = "https://www.fontshare.com/fonts/satoshi";
+    const provider = new OfficialSiteProvider({
+      fetch: async (_input, init) => {
+        expect(init?.redirect).toBe("manual");
+        return responseAt(url, await fixture("family-page.html"), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+      clock,
+    });
 
     const evidence = await provider.getFamilyEvidence("satoshi");
 
     expect(evidence).toEqual({
-      family: {
-        id: "satoshi",
-        name: "Satoshi",
-        styles: [],
-        familyUrl: "https://www.fontshare.com/fonts/satoshi",
-        specimenUrl: "https://www.fontshare.com/fonts/satoshi/specimen",
-        license: {
-          class: "ITF_FFL",
-          sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
-          ambiguous: false,
-          redistributable: false,
-          evidenceText: "ITF Free Font License",
-          retrievedAt,
-        },
-        provider: "official-site",
-        retrievedAt,
-      },
-      embedUrl: "https://www.fontshare.com/fonts/satoshi/embed",
-      downloadUrl: "https://cdn.fontshare.com/satoshi.zip",
+      officialUrl: url,
+      missingFields: [
+        "familyName",
+        "license",
+        "styles",
+        "specimenUrl",
+        "embedUrl",
+        "downloadUrl",
+      ],
+      retrievedAt,
     });
-    expect(fetchImpl).toHaveBeenCalledWith(
-      "https://www.fontshare.com/fonts/satoshi",
-      expect.objectContaining({ redirect: "follow", signal: expect.any(AbortSignal) }),
-    );
+    expect(evidence).not.toHaveProperty("familyName");
   });
 
-  it("leaves optional links missing and license ambiguous when explicit evidence is absent", async () => {
-    const html =
-      '<link rel="canonical" href="/fonts/satoshi"><meta property="og:title" content="Satoshi">';
+  it("uses only family-bound semantic selectors and approved purpose paths", async () => {
+    const url = "https://www.fontshare.com/fonts/satoshi";
+    const html = `
+      <meta property="og:title" content="Wrong generic title">
+      <meta name="fontshare:family-name" data-font-slug="satoshi" content="Satoshi">
+      <meta name="fontshare:license-name" data-font-slug="satoshi" content="ITF Free Font License">
+      <a rel="license" data-font-slug="satoshi" href="/licenses/itf-ffl">License</a>
+      <a data-fontshare-purpose="specimen" data-font-slug="satoshi" href="/fonts/satoshi/specimen">Specimen</a>
+      <a data-fontshare-purpose="embed" data-font-slug="satoshi" href="/fonts/satoshi/embed">Embed</a>
+      <a data-fontshare-purpose="download" data-font-slug="satoshi" href="https://example.com/private">Download</a>
+      <a data-fontshare-purpose="specimen" data-font-slug="kihim" href="/fonts/kihim/specimen">Other</a>
+    `;
     const provider = new OfficialSiteProvider({
       fetch: async () =>
-        response(html, { headers: { "content-type": "text/html" } }),
+        responseAt(url, html, { headers: { "content-type": "text/html" } }),
       clock,
     });
 
     const evidence = await provider.getFamilyEvidence("satoshi");
 
-    expect(evidence).not.toHaveProperty("embedUrl");
-    expect(evidence).not.toHaveProperty("downloadUrl");
-    expect(evidence.family).not.toHaveProperty("specimenUrl");
-    expect(evidence.family.license).toMatchObject({
-      class: "AMBIGUOUS",
-      ambiguous: true,
-      sourceUrl: "https://www.fontshare.com/fonts/satoshi",
-      retrievedAt,
+    expect(evidence).toMatchObject({
+      officialUrl: url,
+      familyName: "Satoshi",
+      specimenUrl: `${url}/specimen`,
+      embedUrl: `${url}/embed`,
+      license: {
+        class: "ITF_FFL",
+        sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
+      },
     });
+    expect(evidence).not.toHaveProperty("downloadUrl");
+    expect(JSON.stringify(evidence)).not.toContain("example.com");
+    expect(JSON.stringify(evidence)).not.toContain("kihim/specimen");
   });
 
   it.each([
-    "http://www.fontshare.com/fonts/satoshi",
-    "https://www.fontshare.com.evil.test/fonts/satoshi",
+    "http://127.0.0.1/private",
+    "http://169.254.169.254/latest/meta-data",
+    "https://www.fontshare.com/fonts/kihim",
+    "https://www.fontshare.com/fonts/%73atoshi",
     "https://user@www.fontshare.com/fonts/satoshi",
     "https://www.fontshare.com:444/fonts/satoshi",
-    "https://www.fontshare.com/licenses/itf-ffl",
-  ])("rejects unsafe family references without fetching: %s", async (reference) => {
-    const fetchImpl = vi.fn<typeof fetch>();
+    "https://www.fontshare.com/fonts/satoshi?next=true",
+    "https://www.fontshare.com/fonts/satoshi#next",
+    "https://www.fontshare.com/fonts/satoshi?",
+    "https://www.fontshare.com/fonts/satoshi#",
+  ])("rejects an unsafe redirect before requesting its target: %s", async (location) => {
+    const url = "https://www.fontshare.com/fonts/satoshi";
+    const redirect = cancellableResponseAt(url, "redirect", {
+      status: 302,
+      headers: { location },
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async () => redirect.response);
     const provider = new OfficialSiteProvider({ fetch: fetchImpl, clock });
 
-    await expect(provider.getFamilyEvidence(reference)).rejects.toBeInstanceOf(
-      TypeError,
-    );
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("rejects a redirect to a suffix host", async () => {
-    const provider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(await fixture("family-page.html"), {
-          headers: { "content-type": "text/html" },
-          url: "https://www.fontshare.com.evil.test/fonts/satoshi",
-        }),
-      clock,
-    });
-
     await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_UNAVAILABLE",
       details: { provider: "official-site", retryable: false },
     });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(redirect.cancelled).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ["query", "https://www.fontshare.com/fonts/satoshi?redirected=true"],
-    ["fragment", "https://www.fontshare.com/fonts/satoshi#redirected"],
-    ["bare query", "https://www.fontshare.com/fonts/satoshi?"],
-    ["bare fragment", "https://www.fontshare.com/fonts/satoshi#"],
-  ])("rejects a final redirect URL containing a %s", async (_kind, finalUrl) => {
-    const provider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(await fixture("family-page.html"), {
+  it("follows one validated trailing-slash redirect manually and cancels the intermediate body", async () => {
+    const firstUrl = "https://www.fontshare.com/fonts/satoshi";
+    const secondUrl = `${firstUrl}/`;
+    const redirect = cancellableResponseAt(firstUrl, "redirect", {
+      status: 308,
+      headers: { location: "/fonts/satoshi/" },
+    });
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(redirect.response)
+      .mockResolvedValueOnce(
+        responseAt(secondUrl, await fixture("family-page.html"), {
           headers: { "content-type": "text/html" },
-          url: finalUrl,
         }),
-      clock,
-    });
-
-    await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
-      code: "PROVIDER_UNAVAILABLE",
-      details: { provider: "official-site", retryable: false },
-    });
-  });
-
-  it("drops suffix-host metadata links and rejects an untrusted canonical URL", async () => {
-    const html = `
-      <link rel="canonical" href="https://www.fontshare.com.evil.test/fonts/satoshi">
-      <meta property="og:title" content="Satoshi">
-      <a rel="license" href="https://www.fontshare.com.evil.test/licenses/itf-ffl">ITF</a>
-      <a data-fontshare-download href="https://cdn.fontshare.com.evil.test/file.zip">Download</a>
-    `;
-    const provider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(html, { headers: { "content-type": "text/html" } }),
-      clock,
-    });
-
-    await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
-      code: "PROVIDER_SCHEMA_CHANGED",
-    });
-  });
-
-  it.each([
-    ["query", "https://www.fontshare.com/fonts/satoshi?canonical=true"],
-    ["fragment", "https://www.fontshare.com/fonts/satoshi#canonical"],
-    ["bare query", "https://www.fontshare.com/fonts/satoshi?"],
-    ["bare fragment", "https://www.fontshare.com/fonts/satoshi#"],
-  ])("rejects canonical metadata containing a %s", async (_kind, canonicalUrl) => {
-    const html = `
-      <link rel="canonical" href="${canonicalUrl}">
-      <meta property="og:title" content="Satoshi">
-    `;
-    const provider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(html, { headers: { "content-type": "text/html" } }),
-      clock,
-    });
-
-    await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
-      code: "PROVIDER_SCHEMA_CHANGED",
-      details: { provider: "official-site", retryable: false },
-    });
-  });
-
-  it("accepts one trailing slash and normalizes it to the canonical family URL", async () => {
-    const html =
-      '<link rel="canonical" href="/fonts/satoshi/"><meta property="og:title" content="Satoshi">';
-    const provider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(html, {
-          headers: { "content-type": "text/html" },
-          url: "https://www.fontshare.com/fonts/satoshi/",
-        }),
-      clock,
-    });
+      );
+    const provider = new OfficialSiteProvider({ fetch: fetchImpl, clock });
 
     await expect(provider.getFamilyEvidence("satoshi")).resolves.toMatchObject({
-      family: { familyUrl: "https://www.fontshare.com/fonts/satoshi" },
+      officialUrl: firstUrl,
     });
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      2,
+      secondUrl,
+      expect.objectContaining({ redirect: "manual" }),
+    );
+    expect(redirect.cancelled).toHaveBeenCalledOnce();
   });
 
-  it("requires HTML and accepts a body exactly at the 2 MiB boundary", async () => {
-    const prefix =
-      '<link rel="canonical" href="/fonts/satoshi"><meta property="og:title" content="Satoshi">';
-    const exactBody = prefix.padEnd(MAX_PROVIDER_RESPONSE_BYTES, " ");
-    const exactProvider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(exactBody, { headers: { "content-type": "text/html" } }),
+  it("preserves one timeout deadline across a validated redirect chain", async () => {
+    vi.useFakeTimers();
+    const firstUrl = "https://www.fontshare.com/fonts/satoshi";
+    const redirect = responseAt(firstUrl, null, {
+      status: 302,
+      headers: { location: "/fonts/satoshi/" },
+    });
+    const signals: AbortSignal[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      signals.push(init!.signal as AbortSignal);
+      if (signals.length === 1) {
+        return redirect;
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("private timeout", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+    const provider = new OfficialSiteProvider({ fetch: fetchImpl, clock });
+    const rejection = expect(
+      provider.getFamilyEvidence("satoshi"),
+    ).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { retryable: true },
+    });
+
+    await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS);
+    await rejection;
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(signals[0]).toBe(signals[1]);
+  });
+
+  it.each([
+    [404, "FAMILY_NOT_FOUND", false],
+    [400, "PROVIDER_UNAVAILABLE", false],
+    [429, "PROVIDER_UNAVAILABLE", true],
+  ] as const)(
+    "cancels an official-site HTTP %i body before returning %s",
+    async (status, code, retryable) => {
+      const url = "https://www.fontshare.com/fonts/satoshi";
+      const result = cancellableResponseAt(url, "private error body", {
+        status,
+        headers: { "content-type": "text/html" },
+      });
+      const provider = new OfficialSiteProvider({
+        fetch: async () => result.response,
+        clock,
+      });
+
+      await expect(provider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
+        code,
+        details: { provider: "official-site", retryable },
+      });
+      expect(result.cancelled).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("cancels oversized and wrong-content-type official responses", async () => {
+    const url = "https://www.fontshare.com/fonts/satoshi";
+    const oversized = cancellableResponseAt(url, "small", {
+      headers: {
+        "content-type": "text/html",
+        "content-length": String(MAX_PROVIDER_RESPONSE_BYTES + 1),
+      },
+    });
+    const wrongType = cancellableResponseAt(url, "private json", {
+      headers: { "content-type": "application/json" },
+    });
+    const oversizedProvider = new OfficialSiteProvider({
+      fetch: async () => oversized.response,
       clock,
     });
     const wrongTypeProvider = new OfficialSiteProvider({
-      fetch: async () =>
-        response(prefix, { headers: { "content-type": "application/json" } }),
+      fetch: async () => wrongType.response,
       clock,
     });
 
-    await expect(exactProvider.getFamilyEvidence("satoshi")).resolves.toMatchObject({
-      family: { id: "satoshi" },
+    await expect(oversizedProvider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      details: { maxBytes: MAX_PROVIDER_RESPONSE_BYTES },
     });
     await expect(wrongTypeProvider.getFamilyEvidence("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_SCHEMA_CHANGED",
     });
+    expect(oversized.cancelled).toHaveBeenCalledOnce();
+    expect(wrongType.cancelled).toHaveBeenCalledOnce();
   });
+
+  it.each(["Satoshi", "satoshi?", "satoshi#"])(
+    "rejects non-canonical slug input without fetching: %s",
+    async (slug) => {
+      const fetchImpl = vi.fn<typeof fetch>();
+      const provider = new OfficialSiteProvider({ fetch: fetchImpl, clock });
+
+      await expect(provider.getFamilyEvidence(slug)).rejects.toBeInstanceOf(TypeError);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
 });
+
+const liveContractTest =
+  process.env.FONTSHARE_LIVE_CONTRACT === "1" ? it : it.skip;
+
+liveContractTest(
+  "matches the opt-in live read-only list/detail contract",
+  async () => {
+    const provider = new FontshareApiProvider({
+      fetch: globalThis.fetch,
+      clock: () => new Date(),
+      state: createFontshareApiProviderState(),
+    });
+
+    const search = await provider.search("satoshi", { limit: 1 });
+    expect(search.sourceComplete).toBe(true);
+    expect(search.families[0]?.familyUrl).toBe(
+      "https://www.fontshare.com/fonts/satoshi",
+    );
+    await expect(provider.getFamily("satoshi")).resolves.toMatchObject({
+      name: "Satoshi",
+      familyUrl: "https://www.fontshare.com/fonts/satoshi",
+    });
+  },
+  20_000,
+);

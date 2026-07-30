@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { CatalogueService } from "../../src/catalogue.js";
 import {
+  API_ORIGIN,
   FontshareApiProvider,
   createFontshareApiProviderState,
 } from "../../src/providers/fontshare-api.js";
@@ -14,8 +15,25 @@ const clock = () => new Date(retrievedAt);
 const fixture = (name: string) =>
   readFile(new URL(`../fixtures/${name}`, import.meta.url), "utf8");
 
-function response(body: string, contentType: string, status = 200): Response {
-  return new Response(body, { status, headers: { "content-type": contentType } });
+function responseAt(
+  url: string,
+  body: ConstructorParameters<typeof Response>[0],
+  init: ResponseInit = {},
+): Response {
+  const result = new Response(body, init);
+  Object.defineProperty(result, "url", { value: url });
+  return result;
+}
+
+function jsonAt(url: string, value: unknown, status = 200): Response {
+  return responseAt(url, JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+async function fixtureJson(name: string): Promise<unknown> {
+  return JSON.parse(await fixture(name));
 }
 
 function catalogue(apiFetch: typeof fetch, siteFetch: typeof fetch): CatalogueService {
@@ -31,83 +49,159 @@ function catalogue(apiFetch: typeof fetch, siteFetch: typeof fetch): CatalogueSe
   });
 }
 
-describe("CatalogueService fallback orchestration", () => {
-  it("falls back to official evidence after API schema rejection with a structured warning", async () => {
+describe("CatalogueService explicit provider matrix", () => {
+  it("normalizes mixed-case input once and returns bound API detail", async () => {
+    const apiFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      return url === `${API_ORIGIN}/v2/fonts`
+        ? jsonAt(url, await fixtureJson("api-list.json"))
+        : jsonAt(url, await fixtureJson("api-detail.json"));
+    });
+    const siteFetch = vi.fn<typeof fetch>();
+    const service = catalogue(apiFetch, siteFetch);
+
+    const result = await service.getFamily("  SaToShi  ");
+
+    expect(result.family).toMatchObject({
+      name: "Satoshi",
+      familyUrl: "https://www.fontshare.com/fonts/satoshi",
+    });
+    expect(result.warnings).toEqual([]);
+    expect(siteFetch).not.toHaveBeenCalled();
+  });
+
+  it("returns an actionable incomplete result after API schema drift and generic official shell", async () => {
+    const listUrl = `${API_ORIGIN}/v2/fonts`;
+    const siteUrl = "https://www.fontshare.com/fonts/satoshi";
     const service = catalogue(
+      async () => jsonAt(listUrl, { renamed: true }),
       async () =>
-        response(
-          JSON.stringify({ data: { renamedFamilyField: "private-shape" } }),
-          "application/json",
-        ),
-      async () => response(await fixture("family-page.html"), "text/html"),
+        responseAt(siteUrl, await fixture("family-page.html"), {
+          headers: { "content-type": "text/html" },
+        }),
     );
 
     const result = await service.getFamily("satoshi");
 
-    expect(result.family).toMatchObject({
-      id: "satoshi",
-      name: "Satoshi",
-      provider: "official-site",
-      retrievedAt,
-      license: { class: "ITF_FFL", ambiguous: false, retrievedAt },
-    });
+    expect(result.family).toBeUndefined();
+    expect(result.officialUrl).toBe(siteUrl);
     expect(result.warnings).toEqual([
       {
         code: "PROVIDER_SCHEMA_CHANGED",
-        message: "The API response schema changed; official-site evidence was used.",
+        message: "The Fontshare provider response could not be validated.",
         provider: "api",
       },
+      {
+        code: "INCOMPLETE_EVIDENCE",
+        message: "The official page is actionable but lacks server-rendered family evidence.",
+        provider: "official-site",
+        sourceUrl: siteUrl,
+        missingFields: [
+          "familyName",
+          "license",
+          "styles",
+          "specimenUrl",
+          "embedUrl",
+          "downloadUrl",
+        ],
+      },
     ]);
-    expect(JSON.stringify(result)).not.toContain("private-shape");
   });
 
-  it("does not turn missing official license evidence into a classification", async () => {
+  it("preserves FAMILY_NOT_FOUND only when both providers establish absence", async () => {
+    const list = (await fixtureJson("api-list.json")) as {
+      count: number;
+      count_total: number;
+      fonts: Array<{ slug: string }>;
+    };
+    list.fonts = list.fonts.filter((font) => font.slug !== "satoshi");
+    list.count = list.fonts.length;
+    list.count_total = list.fonts.length;
     const service = catalogue(
-      async () => response("{\"unexpected\":true}", "application/json"),
-      async () =>
-        response(
-          '<link rel="canonical" href="/fonts/satoshi"><meta property="og:title" content="Satoshi">',
-          "text/html",
-        ),
+      async (input) => jsonAt(String(input), list),
+      async (input) =>
+        responseAt(String(input), "missing", {
+          status: 404,
+          headers: { "content-type": "text/html" },
+        }),
     );
 
-    const result = await service.getFamily("satoshi");
-
-    expect(result.family.license).toMatchObject({
-      class: "AMBIGUOUS",
-      ambiguous: true,
+    await expect(service.getFamily("satoshi")).rejects.toMatchObject({
+      code: "FAMILY_NOT_FOUND",
+      details: { familyId: "satoshi", retryable: false },
     });
   });
 
-  it("preserves schema-changed when an official link exists but family metadata is incomplete", async () => {
+  it("preserves API schema drift when official site establishes only absence", async () => {
     const service = catalogue(
-      async () => response("{\"unexpected\":true}", "application/json"),
-      async () =>
-        response('<link rel="canonical" href="/fonts/satoshi">', "text/html"),
+      async (input) => jsonAt(String(input), { renamed: true }),
+      async (input) =>
+        responseAt(String(input), "missing", {
+          status: 404,
+          headers: { "content-type": "text/html" },
+        }),
     );
 
     await expect(service.getFamily("satoshi")).rejects.toMatchObject({
       code: "PROVIDER_SCHEMA_CHANGED",
-      details: { provider: "official-site", retryable: false },
+      details: { provider: "api", retryable: false },
     });
   });
 
-  it("throws PROVIDER_UNAVAILABLE only when neither provider establishes the family", async () => {
-    const apiFetch = vi.fn<typeof fetch>().mockResolvedValue(
-      response("upstream unavailable secret", "application/json", 503),
-    );
+  it("labels API absence versus official family evidence as disagreement and incomplete", async () => {
+    const list = (await fixtureJson("api-list.json")) as {
+      count: number;
+      count_total: number;
+      fonts: Array<{ slug: string }>;
+    };
+    list.fonts = list.fonts.filter((font) => font.slug !== "satoshi");
+    list.count = list.fonts.length;
+    list.count_total = list.fonts.length;
+    const siteUrl = "https://www.fontshare.com/fonts/satoshi";
+    const html =
+      '<meta name="fontshare:family-name" data-font-slug="satoshi" content="Satoshi">';
     const service = catalogue(
-      apiFetch,
-      async () => response("not found secret", "text/html", 404),
+      async (input) => jsonAt(String(input), list),
+      async () =>
+        responseAt(siteUrl, html, { headers: { "content-type": "text/html" } }),
     );
 
-    const error = await service.getFamily("satoshi").catch((caught: unknown) => caught);
+    const result = await service.getFamily("satoshi");
 
-    expect(apiFetch).toHaveBeenCalledTimes(3);
-    expect(error).toMatchObject({
+    expect(result.warnings.map((warning) => warning.code)).toEqual([
+      "FAMILY_NOT_FOUND",
+      "PROVIDER_DISAGREEMENT",
+      "INCOMPLETE_EVIDENCE",
+    ]);
+  });
+
+  it("labels client-side bounded search and never claims server-side filtering", async () => {
+    const service = catalogue(
+      async (input) => jsonAt(String(input), await fixtureJson("api-list.json")),
+      vi.fn<typeof fetch>(),
+    );
+
+    const result = await service.search("satoshi", { limit: 1 });
+
+    expect(result).toMatchObject({ total: 1 });
+    expect(result.warnings).toEqual([
+      {
+        code: "INCOMPLETE_EVIDENCE",
+        message: "Search is client-side over the provider's bounded complete catalogue snapshot.",
+        provider: "api",
+        missingFields: ["serverSideQuery"],
+      },
+    ]);
+  });
+
+  it("returns controlled unsupported status for pairings", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const service = catalogue(fetchImpl, fetchImpl);
+
+    await expect(service.getPairings(" SaToShi ")).rejects.toMatchObject({
       code: "PROVIDER_UNAVAILABLE",
-      details: { familyId: "satoshi", retryable: true },
+      details: { provider: "api", retryable: false },
     });
-    expect(JSON.stringify(error)).not.toContain("secret");
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

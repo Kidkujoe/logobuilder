@@ -2,35 +2,32 @@ import { load } from "cheerio";
 
 import { FontshareError } from "../errors.js";
 import { classifyLicense } from "../licensing/classify.js";
-import {
-  FontFamilySchema,
-  type FontFamily,
-} from "../schemas.js";
+import type { LicenseEvidence } from "../schemas.js";
 import {
   MAX_PROVIDER_RESPONSE_BYTES,
   PROVIDER_TIMEOUT_MS,
   type ProviderClock,
 } from "./fontshare-api.js";
+import {
+  ResponseReadError,
+  ResponseTooLargeError,
+  cancelResponseBody,
+  readBoundedText,
+} from "./http.js";
 
 const SITE_ORIGIN = "https://www.fontshare.com";
+const MAX_REDIRECT_HOPS = 3;
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const trustedLinkHosts = new Set([
-  "www.fontshare.com",
-  "fontshare.com",
-  "api.fontshare.com",
-  "cdn.fontshare.com",
-]);
-
-class ResponseTooLargeError extends Error {
-  constructor(readonly receivedBytes: number) {
-    super("Provider response exceeded the byte limit");
-  }
-}
 
 export type OfficialFamilyEvidence = Readonly<{
-  family: FontFamily;
+  officialUrl: string;
+  retrievedAt: string;
+  familyName?: string;
+  license?: LicenseEvidence;
+  specimenUrl?: string;
   embedUrl?: string;
   downloadUrl?: string;
+  missingFields: string[];
 }>;
 
 export type OfficialSiteProviderDependencies = Readonly<{
@@ -38,37 +35,11 @@ export type OfficialSiteProviderDependencies = Readonly<{
   clock: ProviderClock;
 }>;
 
-function parseFamilyReference(reference: string): string {
-  const normalized = reference.trim();
-  if (slugPattern.test(normalized)) {
-    return normalized;
+function canonicalSlug(value: string): string {
+  if (!slugPattern.test(value)) {
+    throw new TypeError("Family slug must already be canonical");
   }
-
-  let url: URL;
-  try {
-    url = new URL(normalized);
-  } catch {
-    throw new TypeError("Family reference must be a normalized slug or official URL");
-  }
-
-  if (
-    url.protocol !== "https:" ||
-    url.origin !== SITE_ORIGIN ||
-    url.hostname !== "www.fontshare.com" ||
-    url.port !== "" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.search !== "" ||
-    url.hash !== ""
-  ) {
-    throw new TypeError("Family URL must be an exact Fontshare HTTPS URL");
-  }
-
-  const match = /^\/fonts\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?$/.exec(url.pathname);
-  if (match?.[1] === undefined) {
-    throw new TypeError("Family URL must identify one Fontshare family");
-  }
-  return match[1];
+  return value;
 }
 
 function familyPageUrls(slug: string): readonly [string, string] {
@@ -76,107 +47,69 @@ function familyPageUrls(slug: string): readonly [string, string] {
   return [canonicalUrl, `${canonicalUrl}/`];
 }
 
-function validateFinalUrl(response: Response, slug: string): void {
-  if (response.url === "") {
-    return;
-  }
-  const finalUrl = new URL(response.url);
-  const allowedUrls = familyPageUrls(slug);
-  const expectedPath = new URL(allowedUrls[0]).pathname;
-  if (
-    finalUrl.protocol !== "https:" ||
-    finalUrl.origin !== SITE_ORIGIN ||
-    finalUrl.hostname !== "www.fontshare.com" ||
-    finalUrl.port !== "" ||
-    finalUrl.username !== "" ||
-    finalUrl.password !== "" ||
-    finalUrl.search !== "" ||
-    finalUrl.hash !== "" ||
-    (finalUrl.pathname !== expectedPath && finalUrl.pathname !== `${expectedPath}/`) ||
-    !allowedUrls.includes(finalUrl.href)
-  ) {
-    throw new FontshareError(
-      "PROVIDER_UNAVAILABLE",
-      "Fontshare redirected outside the trusted family page.",
-      { provider: "official-site", retryable: false },
-    );
-  }
-}
-
-function trustedLink(
-  candidate: string | undefined,
+function exactAllowedUrl(
+  candidate: string,
+  allowedUrls: readonly string[],
   baseUrl: string,
 ): string | undefined {
-  if (candidate === undefined || candidate.trim() === "") {
-    return undefined;
-  }
-
   try {
-    const url = new URL(candidate.trim(), baseUrl);
-    if (
-      url.protocol !== "https:" ||
-      url.port !== "" ||
-      url.username !== "" ||
-      url.password !== "" ||
-      !trustedLinkHosts.has(url.hostname)
-    ) {
-      return undefined;
-    }
-    return url.href;
+    const url = new URL(candidate, baseUrl);
+    return allowedUrls.includes(url.href) ? url.href : undefined;
   } catch {
     return undefined;
   }
 }
 
-function canonicalFamilyUrl(
-  candidate: string | undefined,
-  slug: string,
-): string | undefined {
-  const urlValue = trustedLink(candidate, SITE_ORIGIN);
-  if (urlValue === undefined) {
-    return undefined;
-  }
-  const url = new URL(urlValue);
+function validateFamilyUrl(url: URL, slug: string): void {
   const allowedUrls = familyPageUrls(slug);
-  return url.search === "" &&
-    url.hash === "" &&
-    url.hostname === "www.fontshare.com" &&
-    (url.pathname === new URL(allowedUrls[0]).pathname ||
-      url.pathname === new URL(allowedUrls[1]).pathname) &&
-    allowedUrls.includes(url.href)
-    ? allowedUrls[0]
-    : undefined;
+  const expectedPaths = allowedUrls.map((value) => new URL(value).pathname);
+  if (
+    url.protocol !== "https:" ||
+    url.origin !== SITE_ORIGIN ||
+    url.hostname !== "www.fontshare.com" ||
+    url.port !== "" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    !expectedPaths.includes(url.pathname) ||
+    !allowedUrls.includes(url.href)
+  ) {
+    throw new FontshareError(
+      "PROVIDER_UNAVAILABLE",
+      "The official site redirect target was not the requested family page.",
+      { provider: "official-site", retryable: false },
+    );
+  }
 }
 
-async function readBoundedHtml(response: Response): Promise<string> {
-  const declaredLength = response.headers.get("content-length");
-  if (declaredLength !== null) {
-    const declaredBytes = Number(declaredLength);
-    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_PROVIDER_RESPONSE_BYTES) {
-      throw new ResponseTooLargeError(declaredBytes);
-    }
+function approvedLicenseUrl(
+  candidate: string | undefined,
+  baseUrl: string,
+): string | undefined {
+  if (candidate === undefined) {
+    return undefined;
   }
-  if (response.body === null) {
-    return "";
-  }
+  return exactAllowedUrl(
+    candidate,
+    [
+      "https://www.fontshare.com/licenses/itf-ffl",
+      "https://www.fontshare.com/licenses/itf-ffl/",
+      "https://openfontlicense.org/",
+    ],
+    baseUrl,
+  );
+}
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let receivedBytes = 0;
-  let html = "";
-  while (true) {
-    const chunk = await reader.read();
-    if (chunk.done) {
-      break;
-    }
-    receivedBytes += chunk.value.byteLength;
-    if (receivedBytes > MAX_PROVIDER_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new ResponseTooLargeError(receivedBytes);
-    }
-    html += decoder.decode(chunk.value, { stream: true });
+function approvedPurposeUrl(
+  candidate: string | undefined,
+  purpose: "specimen" | "embed",
+  slug: string,
+  baseUrl: string,
+): string | undefined {
+  if (candidate === undefined) {
+    return undefined;
   }
-  return html + decoder.decode();
+  const canonical = `${SITE_ORIGIN}/fonts/${encodeURIComponent(slug)}/${purpose}`;
+  return exactAllowedUrl(candidate, [canonical, `${canonical}/`], baseUrl);
 }
 
 export class OfficialSiteProvider {
@@ -189,42 +122,64 @@ export class OfficialSiteProvider {
   }
 
   async getFamilyEvidence(reference: string): Promise<OfficialFamilyEvidence> {
-    const slug = parseFamilyReference(reference);
-    const requestUrl = new URL(`/fonts/${slug}`, SITE_ORIGIN).href;
+    const slug = canonicalSlug(reference);
+    const [officialUrl] = familyPageUrls(slug);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
 
-    let response: Response;
-    let html: string;
     try {
-      response = await this.#fetch(requestUrl, {
-        method: "GET",
-        headers: { accept: "text/html" },
-        redirect: "follow",
-        signal: controller.signal,
-      });
-      validateFinalUrl(response, slug);
-      if (!response.ok) {
-        await response.body?.cancel();
+      const response = await this.#fetchFollowingSafeRedirects(
+        officialUrl,
+        slug,
+        controller.signal,
+      );
+      if (response.status === 404) {
+        await cancelResponseBody(response);
+        throw new FontshareError(
+          "FAMILY_NOT_FOUND",
+          "The official Fontshare family page was not found.",
+          {
+            familyId: slug,
+            provider: "official-site",
+            retryable: false,
+          },
+        );
+      }
+      if (
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status >= 500
+      ) {
+        await cancelResponseBody(response);
         throw new FontshareError(
           "PROVIDER_UNAVAILABLE",
-          "The official Fontshare family page was unavailable.",
-          {
-            provider: "official-site",
-            retryable: response.status === 429 || response.status >= 500,
-          },
+          "The official Fontshare family page was temporarily unavailable.",
+          { provider: "official-site", retryable: true },
+        );
+      }
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        throw new FontshareError(
+          "PROVIDER_UNAVAILABLE",
+          "The official Fontshare family page returned a client error.",
+          { provider: "official-site", retryable: false },
         );
       }
       const contentType = response.headers.get("content-type")?.trim() ?? "";
       if (!/^text\/html(?:;|$)/i.test(contentType)) {
-        await response.body?.cancel();
+        await cancelResponseBody(response);
         throw new FontshareError(
           "PROVIDER_SCHEMA_CHANGED",
           "The official Fontshare page did not return HTML.",
           { provider: "official-site", retryable: false },
         );
       }
-      html = await readBoundedHtml(response);
+
+      const html = await readBoundedText(
+        response,
+        MAX_PROVIDER_RESPONSE_BYTES,
+      );
+      return this.#extractEvidence(html, slug, officialUrl);
     } catch (error) {
       if (error instanceof FontshareError) {
         throw error;
@@ -243,73 +198,172 @@ export class OfficialSiteProvider {
       }
       throw new FontshareError(
         "PROVIDER_UNAVAILABLE",
-        "The official Fontshare page request failed.",
-        { provider: "official-site", retryable: true },
+        "The official Fontshare page request failed within its deadline.",
+        {
+          provider: "official-site",
+          retryable:
+            controller.signal.aborted || error instanceof ResponseReadError,
+        },
       );
     } finally {
       clearTimeout(timeout);
     }
+  }
 
-    const $ = load(html);
-    const familyUrl = canonicalFamilyUrl(
-      $('link[rel~="canonical"]').first().attr("href"),
-      slug,
+  async #fetchFollowingSafeRedirects(
+    initialUrl: string,
+    slug: string,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    let currentUrl = new URL(initialUrl);
+    const visited = new Set<string>();
+
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      validateFamilyUrl(currentUrl, slug);
+      if (visited.has(currentUrl.href)) {
+        throw new FontshareError(
+          "PROVIDER_UNAVAILABLE",
+          "The official Fontshare redirect chain looped.",
+          { provider: "official-site", retryable: false },
+        );
+      }
+      visited.add(currentUrl.href);
+
+      const response = await this.#fetch(currentUrl.href, {
+        method: "GET",
+        headers: { accept: "text/html" },
+        redirect: "manual",
+        signal,
+      });
+      if (response.url !== currentUrl.href) {
+        await cancelResponseBody(response);
+        throw new FontshareError(
+          "PROVIDER_UNAVAILABLE",
+          "The official site response URL differed from its validated request.",
+          { provider: "official-site", retryable: false },
+        );
+      }
+
+      if (response.status < 300 || response.status >= 400) {
+        return response;
+      }
+
+      const location = response.headers.get("location");
+      await cancelResponseBody(response);
+      if (location === null || hop === MAX_REDIRECT_HOPS) {
+        throw new FontshareError(
+          "PROVIDER_UNAVAILABLE",
+          "The official Fontshare redirect chain was invalid or too long.",
+          { provider: "official-site", retryable: false },
+        );
+      }
+
+      let target: URL;
+      try {
+        target = new URL(location, currentUrl);
+      } catch {
+        throw new FontshareError(
+          "PROVIDER_UNAVAILABLE",
+          "The official Fontshare redirect target was invalid.",
+          { provider: "official-site", retryable: false },
+        );
+      }
+      validateFamilyUrl(target, slug);
+      currentUrl = target;
+    }
+
+    throw new FontshareError(
+      "PROVIDER_UNAVAILABLE",
+      "The official Fontshare redirect chain exceeded its hop limit.",
+      { provider: "official-site", retryable: false },
     );
-    const name = $('meta[property="og:title"]').first().attr("content")?.trim();
-    if (familyUrl === undefined || name === undefined || name === "") {
+  }
+
+  #extractEvidence(
+    html: string,
+    slug: string,
+    officialUrl: string,
+  ): OfficialFamilyEvidence {
+    const $ = load(html);
+    const canonicalCandidate = $('link[rel~="canonical"]')
+      .first()
+      .attr("href");
+    if (
+      canonicalCandidate !== undefined &&
+      exactAllowedUrl(
+        canonicalCandidate,
+        familyPageUrls(slug),
+        officialUrl,
+      ) === undefined
+    ) {
       throw new FontshareError(
         "PROVIDER_SCHEMA_CHANGED",
-        "The official Fontshare page lacked explicit family metadata.",
+        "The official page canonical metadata identified another resource.",
         { provider: "official-site", retryable: false },
       );
     }
 
-    const licenseText =
-      $('meta[name="fontshare:license"]').first().attr("content")?.trim() ||
-      $("[data-fontshare-license]").first().attr("data-fontshare-license")?.trim();
-    const licenseUrl =
-      trustedLink($('a[rel~="license"]').first().attr("href"), familyUrl) ??
-      trustedLink($('link[rel~="license"]').first().attr("href"), familyUrl);
-    const specimenUrl =
-      trustedLink(
-        $("[data-fontshare-specimen]").first().attr("href"),
-        familyUrl,
-      ) ??
-      trustedLink(
-        $('meta[name="fontshare:specimen-url"]').first().attr("content"),
-        familyUrl,
-      );
-    const embedUrl =
-      trustedLink(
-        $('meta[name="fontshare:embed-url"]').first().attr("content"),
-        familyUrl,
-      ) ??
-      trustedLink($("[data-fontshare-embed]").first().attr("href"), familyUrl);
-    const downloadUrl =
-      trustedLink(
-        $("[data-fontshare-download]").first().attr("href"),
-        familyUrl,
-      ) ?? trustedLink($("a[download]").first().attr("href"), familyUrl);
+    const binding = `[data-font-slug="${slug}"]`;
+    const familyName = $(
+      `meta[name="fontshare:family-name"]${binding}`,
+    )
+      .first()
+      .attr("content")
+      ?.trim();
+    const licenseName = $(
+      `meta[name="fontshare:license-name"]${binding}`,
+    )
+      .first()
+      .attr("content")
+      ?.trim();
+    const licenseUrl = approvedLicenseUrl(
+      $(`a[rel~="license"]${binding}`).first().attr("href"),
+      officialUrl,
+    );
+    const specimenUrl = approvedPurposeUrl(
+      $(`a[data-fontshare-purpose="specimen"]${binding}`)
+        .first()
+        .attr("href"),
+      "specimen",
+      slug,
+      officialUrl,
+    );
+    const embedUrl = approvedPurposeUrl(
+      $(`a[data-fontshare-purpose="embed"]${binding}`).first().attr("href"),
+      "embed",
+      slug,
+      officialUrl,
+    );
     const retrievedAt = this.#clock().toISOString();
+    const license =
+      licenseUrl === undefined
+        ? undefined
+        : {
+            ...classifyLicense(licenseName, licenseUrl),
+            retrievedAt,
+          };
 
-    const family = FontFamilySchema.parse({
-      id: slug,
-      name,
-      styles: [],
-      familyUrl,
-      ...(specimenUrl === undefined ? {} : { specimenUrl }),
-      license: {
-        ...classifyLicense(licenseText, licenseUrl ?? familyUrl),
-        retrievedAt,
-      },
-      provider: "official-site",
-      retrievedAt,
-    });
+    const missingFields = [
+      ...(familyName === undefined || familyName === ""
+        ? ["familyName"]
+        : []),
+      ...(license === undefined ? ["license"] : []),
+      "styles",
+      ...(specimenUrl === undefined ? ["specimenUrl"] : []),
+      ...(embedUrl === undefined ? ["embedUrl"] : []),
+      "downloadUrl",
+    ];
 
     return {
-      family,
+      officialUrl,
+      retrievedAt,
+      ...(familyName === undefined || familyName === ""
+        ? {}
+        : { familyName }),
+      ...(license === undefined ? {} : { license }),
+      ...(specimenUrl === undefined ? {} : { specimenUrl }),
       ...(embedUrl === undefined ? {} : { embedUrl }),
-      ...(downloadUrl === undefined ? {} : { downloadUrl }),
+      missingFields,
     };
   }
 }
