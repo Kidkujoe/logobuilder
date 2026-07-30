@@ -691,8 +691,8 @@ function validWoff2(bytes: Uint8Array, maxBytes: number): boolean {
 }
 
 /**
- * Performs container-level structural validation. This does not validate
- * glyph semantics or decompress WOFF/WOFF2 payloads.
+ * Performs bounded container-level structural validation only. Callers that
+ * require a renderable font must additionally use a semantic font decoder.
  */
 export function detectFontFormat(
   bytes: Uint8Array,

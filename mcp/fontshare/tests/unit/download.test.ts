@@ -1,0 +1,1274 @@
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { deflateRawSync } from "node:zlib";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  downloadFont,
+  fontPackagingPolicy,
+  validateFontSemantics,
+} from "../../src/downloads/download.js";
+import { atomicPlaceNoReplace } from "../../src/downloads/overwrite-safety.js";
+import { FontshareError } from "../../src/errors.js";
+import type { FontFamily } from "../../src/schemas.js";
+
+const temporaryDirectories: string[] = [];
+
+async function projectDirectory(): Promise<string> {
+  const parent = await mkdtemp(path.join(tmpdir(), "fontshare-download-"));
+  temporaryDirectories.push(parent);
+  const project = path.join(parent, "project");
+  await mkdir(project);
+  return project;
+}
+
+async function familyDirectoryForTest(
+  projectRoot: string,
+  familyName: string,
+): Promise<string> {
+  const directory = path.join(
+    projectRoot,
+    ".fonts",
+    "fontshare",
+    familyName,
+  );
+  await mkdir(directory, { recursive: true });
+  return directory;
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(
+    temporaryDirectories.splice(0).map((directory) =>
+      rm(directory, { recursive: true, force: true }),
+    ),
+  );
+});
+
+function family(
+  overrides: Partial<FontFamily> = {},
+): FontFamily {
+  return {
+    id: "satoshi",
+    name: "Satoshi",
+    familyUrl: "https://www.fontshare.com/fonts/satoshi",
+    styles: [
+      {
+        id: "satoshi-regular",
+        name: "Regular",
+        weight: 400,
+        slant: "normal",
+        formats: ["ttf"],
+        downloadUrl:
+          "https://api.fontshare.com/v2/fonts/download/satoshi",
+      },
+    ],
+    license: {
+      class: "OFL",
+      sourceUrl: "https://openfontlicense.org/",
+      ambiguous: false,
+      redistributable: true,
+      evidenceText: "SIL Open Font License 1.1",
+      retrievedAt: "2026-07-30T08:00:00.000Z",
+    },
+    provider: "api",
+    retrievedAt: "2026-07-30T08:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function expectCode(code: FontshareError["code"]) {
+  return expect.objectContaining({ code });
+}
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+type ZipFixtureEntry = Readonly<{
+  name: string;
+  bytes: Uint8Array;
+  compress?: boolean;
+  unixMode?: number;
+  creatorHost?: number;
+  declaredUncompressedSize?: number;
+}>;
+
+function zip(entries: readonly ZipFixtureEntry[]): Uint8Array {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let localOffset = 0;
+
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8");
+    const source = Buffer.from(entry.bytes);
+    const payload =
+      entry.compress === true ? deflateRawSync(source) : source;
+    const checksum = crc32(source);
+    const declaredSize =
+      entry.declaredUncompressedSize ?? source.byteLength;
+    const local = Buffer.alloc(30 + name.byteLength);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(entry.compress === true ? 8 : 0, 8);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(payload.byteLength, 18);
+    local.writeUInt32LE(declaredSize, 22);
+    local.writeUInt16LE(name.byteLength, 26);
+    name.copy(local, 30);
+    localParts.push(local, payload);
+
+    const central = Buffer.alloc(46 + name.byteLength);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(((entry.creatorHost ?? 3) << 8) | 20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(entry.compress === true ? 8 : 0, 10);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(payload.byteLength, 20);
+    central.writeUInt32LE(declaredSize, 24);
+    central.writeUInt16LE(name.byteLength, 28);
+    central.writeUInt32LE(
+      ((entry.unixMode ?? 0o100644) << 16) >>> 0,
+      38,
+    );
+    central.writeUInt32LE(localOffset, 42);
+    name.copy(central, 46);
+    centralParts.push(central);
+    localOffset += local.byteLength + payload.byteLength;
+  }
+
+  const centralOffset = localOffset;
+  const centralSize = centralParts.reduce(
+    (total, part) => total + part.byteLength,
+    0,
+  );
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(centralOffset, 16);
+  return Buffer.concat([...localParts, ...centralParts, end]);
+}
+
+function utf16be(value: string): Buffer {
+  return Buffer.from(
+    [...value].flatMap((character) => [0, character.charCodeAt(0)]),
+  );
+}
+
+function validTtf(
+  options: Readonly<{
+    familyName?: string;
+    styleName?: string;
+  }> = {},
+): Uint8Array {
+  const familyName = options.familyName ?? "Satoshi";
+  const styleName = options.styleName ?? "Regular";
+  const tables = new Map<string, Buffer>();
+  let table = Buffer.alloc(54);
+  table.writeUInt32BE(0x00010000, 0);
+  table.writeUInt32BE(0x00010000, 4);
+  table.writeUInt32BE(0x5f0f3cf5, 12);
+  table.writeUInt16BE(1000, 18);
+  table.writeInt16BE(-200, 38);
+  table.writeInt16BE(500, 40);
+  table.writeInt16BE(800, 42);
+  table.writeUInt16BE(8, 46);
+  table.writeInt16BE(2, 48);
+  tables.set("head", table);
+
+  table = Buffer.alloc(36);
+  table.writeUInt32BE(0x00010000, 0);
+  table.writeInt16BE(800, 4);
+  table.writeInt16BE(-200, 6);
+  table.writeUInt16BE(500, 10);
+  table.writeInt16BE(1, 18);
+  table.writeUInt16BE(1, 34);
+  tables.set("hhea", table);
+
+  table = Buffer.alloc(32);
+  table.writeUInt32BE(0x00010000, 0);
+  table.writeUInt16BE(2, 4);
+  tables.set("maxp", table);
+  table = Buffer.alloc(6);
+  table.writeUInt16BE(500, 0);
+  tables.set("hmtx", table);
+  table = Buffer.alloc(6);
+  table.writeUInt16BE(5, 2);
+  table.writeUInt16BE(10, 4);
+  tables.set("loca", table);
+  tables.set("glyf", Buffer.alloc(20));
+
+  table = Buffer.alloc(44);
+  table.writeUInt16BE(1, 2);
+  table.writeUInt16BE(3, 4);
+  table.writeUInt16BE(1, 6);
+  table.writeUInt32BE(12, 8);
+  table.writeUInt16BE(4, 12);
+  table.writeUInt16BE(32, 14);
+  table.writeUInt16BE(4, 18);
+  table.writeUInt16BE(4, 20);
+  table.writeUInt16BE(1, 22);
+  table.writeUInt16BE(65, 26);
+  table.writeUInt16BE(0xffff, 28);
+  table.writeUInt16BE(65, 32);
+  table.writeUInt16BE(0xffff, 34);
+  table.writeInt16BE(-64, 36);
+  table.writeInt16BE(1, 38);
+  tables.set("cmap", table);
+
+  const names = [
+    [1, utf16be(familyName)],
+    [2, utf16be(styleName)],
+    [
+      6,
+      utf16be(
+        `${familyName.replace(/\s+/g, "")}-${styleName.replace(/\s+/g, "")}`,
+      ),
+    ],
+  ] as const;
+  const nameLength = names.reduce(
+    (total, [, value]) => total + value.byteLength,
+    0,
+  );
+  table = Buffer.alloc(42 + nameLength);
+  table.writeUInt16BE(3, 2);
+  table.writeUInt16BE(42, 4);
+  let recordOffset = 6;
+  let stringOffset = 0;
+  for (const [nameId, value] of names) {
+    table.writeUInt16BE(3, recordOffset);
+    table.writeUInt16BE(1, recordOffset + 2);
+    table.writeUInt16BE(0x0409, recordOffset + 4);
+    table.writeUInt16BE(nameId, recordOffset + 6);
+    table.writeUInt16BE(value.byteLength, recordOffset + 8);
+    table.writeUInt16BE(stringOffset, recordOffset + 10);
+    value.copy(table, 42 + stringOffset);
+    recordOffset += 12;
+    stringOffset += value.byteLength;
+  }
+  tables.set("name", table);
+  table = Buffer.alloc(32);
+  table.writeUInt32BE(0x00030000, 0);
+  tables.set("post", table);
+
+  const tags = [...tables.keys()].sort();
+  const directoryBytes = 12 + tags.length * 16;
+  const totalBytes =
+    directoryBytes +
+    [...tables.values()].reduce(
+      (total, value) => total + Math.ceil(value.byteLength / 4) * 4,
+      0,
+    );
+  const font = Buffer.alloc(totalBytes);
+  font.writeUInt32BE(0x00010000, 0);
+  font.writeUInt16BE(tags.length, 4);
+  let offset = directoryBytes;
+  tags.forEach((tag, index) => {
+    const value = tables.get(tag)!;
+    const record = 12 + index * 16;
+    font.write(tag, record, 4, "ascii");
+    font.writeUInt32BE(offset, record + 8);
+    font.writeUInt32BE(value.byteLength, record + 12);
+    value.copy(font, offset);
+    offset += Math.ceil(value.byteLength / 4) * 4;
+  });
+  return font;
+}
+
+function archiveResponse(
+  body: Uint8Array,
+  url = "https://api.fontshare.com/v2/fonts/download/satoshi",
+  init: ResponseInit = {},
+): Response {
+  const response = new Response(body, {
+    status: 200,
+    headers: { "content-type": "application/zip" },
+    ...init,
+  });
+  Object.defineProperty(response, "url", { value: url });
+  return response;
+}
+
+function regularArchive(
+  font = validTtf(),
+  extraEntries: readonly ZipFixtureEntry[] = [],
+): Uint8Array {
+  return zip([
+    { name: "Satoshi-Regular.ttf", bytes: font, compress: true },
+    {
+      name: "OFL.txt",
+      bytes: new TextEncoder().encode("Official bundled OFL notice."),
+    },
+    ...extraEntries,
+  ]);
+}
+
+describe("downloadFont preflight", () => {
+  it("rejects ambiguous license evidence before fetching", async () => {
+    const projectRoot = await projectDirectory();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+
+    await expect(
+      downloadFont(
+        {
+          family: family({
+            license: {
+              class: "AMBIGUOUS",
+              sourceUrl: "https://www.fontshare.com/fonts/satoshi",
+              ambiguous: true,
+            },
+          }),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "AMBIGUOUS",
+          signal: new AbortController().signal,
+        },
+        { fetch, clock: () => new Date("2026-07-30T09:00:00.000Z") },
+      ),
+    ).rejects.toEqual(expectCode("LICENSE_AMBIGUOUS"));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("requires acknowledgement of the exact verified license class", async () => {
+    const projectRoot = await projectDirectory();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "ITF_FFL",
+          signal: new AbortController().signal,
+        },
+        { fetch, clock: () => new Date("2026-07-30T09:00:00.000Z") },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("requires a family-scoped canonical official download URL", async () => {
+    const projectRoot = await projectDirectory();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const noDownload = family({
+      styles: [
+        {
+          id: "satoshi-regular",
+          name: "Regular",
+          weight: 400,
+          slant: "normal",
+          formats: ["ttf"],
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: noDownload,
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        { fetch, clock: () => new Date("2026-07-30T09:00:00.000Z") },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_NOT_OFFICIAL"));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("font semantic validation", () => {
+  it("forces meaningful name, character-map, glyph, and outline access", () => {
+    expect(validateFontSemantics(validTtf())).toEqual({
+      familyName: "Satoshi",
+      subfamilyName: "Regular",
+      postscriptName: "Satoshi-Regular",
+      glyphCount: 2,
+      characterCount: 2,
+    });
+  });
+
+  it("rejects a structurally plausible container with invalid font semantics", () => {
+    const fake = new Uint8Array(29);
+    fake.set([0x00, 0x01, 0x00, 0x00]);
+    fake[5] = 1;
+    fake.set(new TextEncoder().encode("test"), 12);
+    const view = new DataView(fake.buffer);
+    view.setUint32(20, 28);
+    view.setUint32(24, 1);
+
+    expect(() => validateFontSemantics(fake)).toThrow(
+      expectCode("UNSUPPORTED_FONT_FORMAT"),
+    );
+  });
+});
+
+describe("downloadFont extraction and placement", () => {
+  it("downloads a selected style, persists complete metadata, and records an OFL notice", async () => {
+    const projectRoot = await projectDirectory();
+    const fetch = vi.fn<typeof globalThis.fetch>(
+      async () => archiveResponse(regularArchive()),
+    );
+
+    const result = await downloadFont(
+      {
+        family: family(),
+        styleIds: ["satoshi-regular"],
+        projectRoot,
+        licenseAcknowledgement: "OFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch,
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+      },
+    );
+
+    expect(fetch).toHaveBeenCalledWith(
+      "https://api.fontshare.com/v2/fonts/download/satoshi",
+      expect.objectContaining({
+        method: "GET",
+        redirect: "manual",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(result.destination).toBe(
+      path.join(projectRoot, ".fonts", "fontshare", "satoshi"),
+    );
+    expect(result.files).toEqual([
+      expect.objectContaining({
+        relativePath: "Satoshi-Regular.ttf",
+        format: "ttf",
+        bytes: validTtf().byteLength,
+        hash: {
+          algorithm: "sha256",
+          value: expect.stringMatching(/^[a-f0-9]{64}$/),
+        },
+      }),
+    ]);
+    expect(result.provenance).toEqual(
+      expect.objectContaining({
+        familyId: "satoshi",
+        familyName: "Satoshi",
+        styleIds: ["satoshi-regular"],
+        sourceUrl:
+          "https://api.fontshare.com/v2/fonts/download/satoshi",
+        provider: "api",
+        downloadedAt: "2026-07-30T09:00:00.000Z",
+        files: result.files,
+      }),
+    );
+    expect(result.redistributable).toBe(true);
+    expect(result.alreadyPresent).toBe(false);
+    expect(result.provenance.license.retrievedAt).toBe(
+      "2026-07-30T08:00:00.000Z",
+    );
+
+    const metadata = JSON.parse(
+      await readFile(
+        path.join(result.destination, "provenance.json"),
+        "utf8",
+      ),
+    );
+    const license = JSON.parse(
+      await readFile(
+        path.join(result.destination, "license.json"),
+        "utf8",
+      ),
+    );
+    expect(metadata).toEqual(result.provenance);
+    expect(license).toEqual(
+      expect.objectContaining({
+        familyId: "satoshi",
+        class: "OFL",
+        retrievedAt: "2026-07-30T08:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [
+          {
+            sourceName: "OFL.txt",
+            text: "Official bundled OFL notice.",
+          },
+        ],
+      }),
+    );
+    expect(fontPackagingPolicy(license)).toEqual({
+      includeBinaries: true,
+      requiredNotices: ["OFL.txt"],
+      reason: "OFL binaries may be bundled only with official notices.",
+    });
+  });
+
+  it("persists an explicit ITF_FFL binary exclusion without fabricating license text", async () => {
+    const projectRoot = await projectDirectory();
+    const itfFamily = family({
+      license: {
+        class: "ITF_FFL",
+        sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
+        ambiguous: false,
+        redistributable: false,
+      },
+    });
+
+    const result = await downloadFont(
+      {
+        family: itfFamily,
+        styleIds: ["satoshi-regular"],
+        projectRoot,
+        licenseAcknowledgement: "ITF_FFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch: async () => archiveResponse(regularArchive()),
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+      },
+    );
+
+    const metadata = JSON.parse(
+      await readFile(
+        path.join(result.destination, "license.json"),
+        "utf8",
+      ),
+    );
+    expect(metadata).toEqual(
+      expect.objectContaining({
+        class: "ITF_FFL",
+        redistributable: false,
+        exclusionPolicy: "exclude-font-binaries",
+      }),
+    );
+    expect(metadata).not.toHaveProperty("evidenceText");
+    expect(result.redistributable).toBe(false);
+    expect(result.warnings.join(" ")).toMatch(
+      /excluded from redistributed packages/i,
+    );
+  });
+
+  it("selects only explicitly requested styles and fails when a requested archive style is missing", async () => {
+    const projectRoot = await projectDirectory();
+    const twoStyles = family({
+      styles: [
+        family().styles[0]!,
+        {
+          id: "satoshi-bold",
+          name: "Bold",
+          weight: 700,
+          slant: "normal",
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/satoshi",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: twoStyles,
+          styleIds: ["satoshi-bold"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(regularArchive()),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("STYLE_NOT_FOUND"));
+  });
+
+  it.each([
+    {
+      name: "parent traversal",
+      entry: {
+        name: "../Satoshi-Regular.ttf",
+        bytes: validTtf(),
+      },
+    },
+    {
+      name: "symlink",
+      entry: {
+        name: "Satoshi-Regular.ttf",
+        bytes: new TextEncoder().encode("../outside"),
+        unixMode: 0o120777,
+      },
+    },
+    {
+      name: "macOS symlink",
+      entry: {
+        name: "NOTICE.txt",
+        bytes: new TextEncoder().encode("../outside"),
+        unixMode: 0o120777,
+        creatorHost: 19,
+      },
+    },
+  ])("blocks a ZIP containing $name entries", async ({ entry }) => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(zip([entry])),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("enforces actual decompressed bytes when the ZIP metadata understates an entry", async () => {
+    const projectRoot = await projectDirectory();
+    const understated = zip([
+      {
+        name: "Satoshi-Regular.ttf",
+        bytes: validTtf(),
+        compress: true,
+        declaredUncompressedSize: 1,
+      },
+    ]);
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(understated),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          archiveLimits: {
+            maxEntries: 10,
+            maxEntryBytes: 100,
+            maxTotalBytes: 100,
+            maxCompressionRatio: 100,
+          },
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("blocks an archive whose compressed metadata exceeds the ratio policy", async () => {
+    const projectRoot = await projectDirectory();
+    const bomb = zip([
+      {
+        name: "Satoshi-Regular.ttf",
+        bytes: validTtf(),
+        compress: true,
+      },
+      {
+        name: "NOTICE.txt",
+        bytes: new Uint8Array(32 * 1024),
+        compress: true,
+      },
+    ]);
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(bomb),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("blocks an archive before extraction when its entry count is over policy", async () => {
+    const projectRoot = await projectDirectory();
+    const tooMany = zip([
+      { name: "Satoshi-Regular.ttf", bytes: validTtf() },
+      { name: "NOTICE.txt", bytes: new Uint8Array([65]) },
+    ]);
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(tooMany),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          archiveLimits: {
+            maxEntries: 1,
+            maxEntryBytes: 1024 * 1024,
+            maxTotalBytes: 1024 * 1024,
+            maxCompressionRatio: 100,
+          },
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("rejects unexpected non-font binaries while permitting only license text notices", async () => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              regularArchive(validTtf(), [
+                {
+                  name: "installer.exe",
+                  bytes: new Uint8Array([0x4d, 0x5a]),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("does not treat reserved notice prefixes with binary extensions as license notices", async () => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              regularArchive(validTtf(), [
+                {
+                  name: "NOTICE.exe",
+                  bytes: new TextEncoder().encode("not a text notice"),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("rejects a semantically unrelated font renamed as the requested style", async () => {
+    const projectRoot = await projectDirectory();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              regularArchive(
+                validTtf({
+                  familyName: "Unrelated",
+                  styleName: "Regular",
+                }),
+              ),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("rejects an italic semantic subfamily renamed as a requested normal style", async () => {
+    const projectRoot = await projectDirectory();
+    const boldFamily = family({
+      styles: [
+        {
+          id: "satoshi-bold",
+          name: "Bold",
+          weight: 700,
+          slant: "normal",
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/satoshi",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: boldFamily,
+          styleIds: ["satoshi-bold"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              zip([
+                {
+                  name: "Satoshi-Bold.ttf",
+                  bytes: validTtf({ styleName: "Bold Italic" }),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it("never overwrites a different existing file", async () => {
+    const projectRoot = await projectDirectory();
+    const request = {
+      family: family(),
+      styleIds: ["satoshi-regular"],
+      projectRoot,
+      licenseAcknowledgement: "OFL" as const,
+      signal: new AbortController().signal,
+    };
+    const dependencies = {
+      fetch: async () => archiveResponse(regularArchive()),
+      clock: () => new Date("2026-07-30T09:00:00.000Z"),
+    };
+    const first = await downloadFont(request, dependencies);
+    const destination = path.join(
+      first.destination,
+      "Satoshi-Regular.ttf",
+    );
+    await unlink(destination);
+    await writeFile(destination, "user-owned");
+
+    await expect(downloadFont(request, dependencies)).rejects.toEqual(
+      expectCode("FILE_EXISTS"),
+    );
+    await expect(readFile(destination, "utf8")).resolves.toBe(
+      "user-owned",
+    );
+  });
+
+  it("reports an identical complete download as already present", async () => {
+    const projectRoot = await projectDirectory();
+    const request = {
+      family: family(),
+      styleIds: ["satoshi-regular"],
+      projectRoot,
+      licenseAcknowledgement: "OFL" as const,
+      signal: new AbortController().signal,
+    };
+    const firstDependencies = {
+      fetch: async () => archiveResponse(regularArchive()),
+      clock: () => new Date("2026-07-30T09:00:00.000Z"),
+    };
+    const laterDependencies = {
+      fetch: firstDependencies.fetch,
+      clock: () => new Date("2026-07-30T10:00:00.000Z"),
+    };
+
+    await expect(downloadFont(request, firstDependencies)).resolves.toEqual(
+      expect.objectContaining({ alreadyPresent: false }),
+    );
+    await expect(downloadFont(request, laterDependencies)).resolves.toEqual(
+      expect.objectContaining({
+        alreadyPresent: true,
+        provenance: expect.objectContaining({
+          downloadedAt: "2026-07-30T09:00:00.000Z",
+        }),
+      }),
+    );
+  });
+
+  it("rolls back a newly placed font when metadata cannot be placed", async () => {
+    const projectRoot = await projectDirectory();
+    const destination = await familyDirectoryForTest(
+      projectRoot,
+      "satoshi",
+    );
+    await writeFile(
+      path.join(destination, "provenance.json"),
+      "user-owned metadata",
+    );
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(regularArchive()),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("FILE_EXISTS"));
+    await expect(
+      access(path.join(destination, "Satoshi-Regular.ttf")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(
+      readFile(path.join(destination, "provenance.json"), "utf8"),
+    ).resolves.toBe("user-owned metadata");
+  });
+
+  it("rolls back only newly placed files when a later placement fails", async () => {
+    const projectRoot = await projectDirectory();
+    const twoStyles = family({
+      styles: [
+        family().styles[0]!,
+        {
+          id: "satoshi-bold",
+          name: "Bold",
+          weight: 700,
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/satoshi",
+        },
+      ],
+    });
+    let placements = 0;
+    const place: typeof atomicPlaceNoReplace = async (options) => {
+      placements += 1;
+      if (placements === 2) {
+        throw new FontshareError(
+          "DOWNLOAD_BLOCKED",
+          "Injected later placement failure.",
+        );
+      }
+      return atomicPlaceNoReplace(options);
+    };
+
+    await expect(
+      downloadFont(
+        {
+          family: twoStyles,
+          styleIds: ["satoshi-regular", "satoshi-bold"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              regularArchive(validTtf(), [
+                {
+                  name: "Satoshi-Bold.ttf",
+                  bytes: validTtf({ styleName: "Bold" }),
+                  compress: true,
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          place,
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+
+    await expect(
+      access(
+        path.join(
+          projectRoot,
+          ".fonts",
+          "fontshare",
+          "satoshi",
+          "Satoshi-Regular.ttf",
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("does not remove a replacement created during rollback", async () => {
+    const projectRoot = await projectDirectory();
+    const replacement = new TextEncoder().encode("replacement");
+    let placements = 0;
+    let firstDestination = "";
+    const place: typeof atomicPlaceNoReplace = async (options) => {
+      placements += 1;
+      if (placements === 1) {
+        firstDestination = options.destinationPath;
+        return atomicPlaceNoReplace(options);
+      }
+      await unlink(firstDestination);
+      await writeFile(firstDestination, replacement);
+      throw new FontshareError(
+        "DOWNLOAD_BLOCKED",
+        "Injected later placement failure.",
+      );
+    };
+
+    await expect(
+      downloadFont(
+        {
+          family: family({
+            styles: [
+              family().styles[0]!,
+              {
+                id: "satoshi-bold",
+                name: "Bold",
+                weight: 700,
+                downloadUrl:
+                  "https://api.fontshare.com/v2/fonts/download/satoshi",
+              },
+            ],
+          }),
+          styleIds: ["satoshi-regular", "satoshi-bold"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              regularArchive(validTtf(), [
+                {
+                  name: "Satoshi-Bold.ttf",
+                  bytes: validTtf({ styleName: "Bold" }),
+                },
+              ]),
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          place,
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+
+    await expect(readFile(firstDestination)).resolves.toEqual(
+      Buffer.from(replacement),
+    );
+  });
+
+  it("fails closed without deleting an identical replacement swapped immediately after placement", async () => {
+    const projectRoot = await projectDirectory();
+    let placements = 0;
+    let replacementPath = "";
+    const place: typeof atomicPlaceNoReplace = async (options) => {
+      const outcome = await atomicPlaceNoReplace(options);
+      placements += 1;
+      if (placements === 1 && outcome === "placed") {
+        replacementPath = options.destinationPath;
+        const bytes = await readFile(replacementPath);
+        await unlink(replacementPath);
+        await writeFile(replacementPath, bytes);
+      }
+      return outcome;
+    };
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(regularArchive()),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          place,
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    await expect(readFile(replacementPath)).resolves.toEqual(
+      Buffer.from(validTtf()),
+    );
+  });
+
+  it("revalidates an injected already-present placement result", async () => {
+    const projectRoot = await projectDirectory();
+    const place: typeof atomicPlaceNoReplace = async () =>
+      "already-present";
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => archiveResponse(regularArchive()),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+          place,
+        },
+      ),
+    ).rejects.toEqual(
+      expect.objectContaining({
+        code: expect.stringMatching(/DOWNLOAD_BLOCKED|FILE_EXISTS/),
+      }),
+    );
+  });
+});
+
+describe("download operation deadline and redirects", () => {
+  it("honors an already-aborted caller signal without fetching", async () => {
+    const projectRoot = await projectDirectory();
+    const controller = new AbortController();
+    controller.abort();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: controller.signal,
+        },
+        {
+          fetch,
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("combines the caller signal with an operation-scoped deadline", async () => {
+    const projectRoot = await projectDirectory();
+    let observedSignal: AbortSignal | undefined;
+    const fetch = vi.fn<typeof globalThis.fetch>(
+      async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          observedSignal = init?.signal as AbortSignal;
+          observedSignal.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        }),
+    );
+    const operation = downloadFont(
+      {
+        family: family(),
+        styleIds: ["satoshi-regular"],
+        projectRoot,
+        licenseAcknowledgement: "OFL",
+        signal: new AbortController().signal,
+      },
+      {
+        fetch,
+        clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        deadlineMs: 20,
+      },
+    );
+
+    await expect(operation).rejects.toEqual(
+      expectCode("DOWNLOAD_BLOCKED"),
+    );
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it("defaults to denying even canonical download redirects", async () => {
+    const projectRoot = await projectDirectory();
+    const redirect = archiveResponse(new Uint8Array(), undefined, {
+      status: 302,
+      headers: {
+        location:
+          "https://api.fontshare.com/v2/fonts/download/satoshi",
+      },
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: family(),
+          styleIds: ["satoshi-regular"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () => redirect,
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+});
+
+describe("font packaging policy", () => {
+  it("always excludes ITF_FFL binaries", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "ITF_FFL",
+        sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: false,
+        exclusionPolicy: "exclude-font-binaries",
+        notices: [],
+      }),
+    ).toEqual({
+      includeBinaries: false,
+      requiredNotices: [],
+      reason:
+        "ITF_FFL font binaries must be excluded from redistributed packages.",
+    });
+  });
+
+  it("blocks OFL bundling when no official notice was supplied", () => {
+    expect(
+      fontPackagingPolicy({
+        familyId: "satoshi",
+        class: "OFL",
+        sourceUrl: "https://openfontlicense.org/",
+        retrievedAt: "2026-07-30T09:00:00.000Z",
+        redistributable: true,
+        exclusionPolicy: "bundle-with-notices",
+        notices: [],
+      }).includeBinaries,
+    ).toBe(false);
+  });
+});

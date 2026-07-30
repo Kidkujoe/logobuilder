@@ -225,11 +225,13 @@ export const InventoryFileStatusSchema = z.enum([
 
 const ValidInventoryFileSchema = DownloadedFileSchema.extend({
   status: z.literal("valid"),
+  actualBytes: z.number().int().nonnegative(),
   actualHash: FileHashSchema,
 }).strict();
 
 const ModifiedInventoryFileSchema = DownloadedFileSchema.extend({
   status: z.literal("modified"),
+  actualBytes: z.number().int().nonnegative(),
   actualHash: FileHashSchema,
 }).strict();
 
@@ -249,6 +251,7 @@ export const LocalInventoryFileSchema = z
     }
 
     const actualMatchesExpected =
+      file.actualBytes === file.bytes &&
       file.actualHash.algorithm === file.hash.algorithm &&
       file.actualHash.value.toLowerCase() === file.hash.value.toLowerCase();
 
@@ -261,8 +264,8 @@ export const LocalInventoryFileSchema = z
         path: ["actualHash"],
         message:
           file.status === "valid"
-            ? "a valid file's actual hash must match its expected hash"
-            : "a modified file's actual hash must differ from its expected hash",
+            ? "a valid file's actual bytes and hash must match its expected record"
+            : "a modified file's actual bytes or hash must differ from its expected record",
       });
     }
   });

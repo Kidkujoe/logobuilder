@@ -116,6 +116,7 @@ const provenance = {
 const validInventoryFile = {
   ...downloadedFile,
   status: "valid",
+  actualBytes: downloadedFile.bytes,
   actualHash: downloadedFile.hash,
 };
 
@@ -649,8 +650,11 @@ describe("local inventory contracts", () => {
   });
 
   it("accepts a missing file without an actual hash", () => {
-    const { actualHash: _actualHash, ...fileWithoutActualHash } =
-      validInventoryFile;
+    const {
+      actualHash: _actualHash,
+      actualBytes: _actualBytes,
+      ...fileWithoutActualHash
+    } = validInventoryFile;
 
     expect(
       LocalInventoryFileSchema.safeParse({
@@ -670,6 +674,7 @@ describe("local inventory contracts", () => {
           {
             ...mutatedFile,
             status: "valid",
+            actualBytes: mutatedFile.bytes,
             actualHash: mutatedFile.hash,
           },
         ],
