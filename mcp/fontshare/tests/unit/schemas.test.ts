@@ -92,7 +92,7 @@ const scores = {
   scriptCoverage: 100,
   licenseFit: 100,
   evidenceCompleteness: 90,
-  total: 86,
+  total: 88.25,
 };
 
 const downloadedFile = {

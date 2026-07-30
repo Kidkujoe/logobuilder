@@ -1,9 +1,11 @@
-import type {
-  FontComparison,
-  FontPairing,
-  FontRecommendation,
-  FontSummary,
-  RecommendationScores,
+import {
+  RECOMMENDATION_SCORE_WEIGHTS,
+  type LicensePreference,
+  type FontComparison,
+  type FontPairing,
+  type FontRecommendation,
+  type FontSummary,
+  type RecommendationScores,
 } from "../schemas.js";
 
 export interface RecommendationBrief {
@@ -13,6 +15,7 @@ export interface RecommendationBrief {
   readonly useCases?: readonly string[];
   readonly requiredScripts?: readonly string[];
   readonly requiredLanguages?: readonly string[];
+  readonly licensePreference?: LicensePreference;
 }
 
 export interface ScoredRecommendation extends FontRecommendation {
@@ -40,16 +43,18 @@ export interface SharedPairingCoverage {
 
 export interface RecommendedPairing extends FontPairing {
   readonly sharedCoverage: SharedPairingCoverage;
+  readonly packagingWarnings: string[];
 }
 
-const SCORE_WEIGHTS = {
-  traitFit: 0.35,
-  useCaseFit: 0.2,
-  legibility: 0.15,
-  scriptCoverage: 0.15,
-  licenseFit: 0.1,
-  evidenceCompleteness: 0.05,
-} as const;
+export interface PairingOptions {
+  readonly limit?: number;
+  readonly candidatePoolLimit?: number;
+}
+
+export const DEFAULT_PAIRING_LIMIT = 10;
+export const MAX_PAIRING_LIMIT = 50;
+export const DEFAULT_PAIRING_CANDIDATE_POOL_LIMIT = 50;
+export const MAX_PAIRING_CANDIDATE_POOL_LIMIT = 100;
 
 type TraitName =
   | "editorial"
@@ -63,18 +68,18 @@ type TraitName =
   | "technical"
   | "traditional";
 
-const TRAIT_SIGNALS: Readonly<Record<TraitName, readonly string[]>> = {
-  editorial: ["serif", "editorial"],
-  elegant: ["serif", "didone"],
-  expressive: ["display", "decorative"],
-  friendly: ["rounded", "soft"],
-  geometric: ["geometric"],
-  humanist: ["humanist"],
-  modern: ["geometric", "grotesk", "sans"],
-  neutral: ["grotesk", "neo-grotesk", "sans"],
-  technical: ["mono", "monospace", "geometric"],
-  traditional: ["serif", "old style", "transitional"],
-};
+const TRAIT_SIGNALS = new Map<TraitName, readonly string[]>([
+  ["editorial", ["serif", "editorial"]],
+  ["elegant", ["serif", "didone"]],
+  ["expressive", ["display", "decorative"]],
+  ["friendly", ["rounded", "soft"]],
+  ["geometric", ["geometric"]],
+  ["humanist", ["humanist"]],
+  ["modern", ["geometric", "grotesk", "sans"]],
+  ["neutral", ["grotesk", "neo-grotesk", "sans"]],
+  ["technical", ["mono", "monospace", "geometric"]],
+  ["traditional", ["serif", "old style", "transitional"]],
+]);
 
 type UseCaseName =
   | "body"
@@ -95,6 +100,13 @@ const USE_CASES = new Set<UseCaseName>([
   "wordmark",
 ]);
 
+const LICENSE_PREFERENCES = new Set<LicensePreference>([
+  "any",
+  "redistributable",
+  "ofl-preferred",
+  "local-use-allowed",
+]);
+
 function clampScore(value: number): number {
   if (!Number.isFinite(value)) {
     return 0;
@@ -103,7 +115,7 @@ function clampScore(value: number): number {
 }
 
 function normalize(value: string): string {
-  return value.trim().replace(/\s+/g, " ").toLowerCase();
+  return value.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function canonicalText(value: string): string {
@@ -136,19 +148,36 @@ function familySignals(family: FontSummary): string {
     .join(" ");
 }
 
+function taxonomyTokens(family: FontSummary): string[] {
+  return familySignals(family).match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+function containsTokenSequence(
+  available: readonly string[],
+  requested: readonly string[],
+): boolean {
+  if (requested.length === 0 || requested.length > available.length) {
+    return false;
+  }
+  return available.some((_, start) =>
+    requested.every((token, offset) => available[start + offset] === token),
+  );
+}
+
 function hasSignal(family: FontSummary, signal: string): boolean {
-  const signals = familySignals(family);
+  const tokens = taxonomyTokens(family);
   const isSans =
-    signals.includes("sans") ||
-    signals.includes("grotesk") ||
-    signals.includes("neo-grotesk");
+    tokens.includes("sans") ||
+    tokens.includes("grotesk") ||
+    containsTokenSequence(tokens, ["neo", "grotesk"]);
   if (signal === "sans") {
     return isSans;
   }
   if (signal === "serif") {
-    return signals.includes("serif") && !isSans;
+    return tokens.includes("serif") && !isSans;
   }
-  return signals.includes(signal);
+  const requestedTokens = normalize(signal).match(/[\p{L}\p{N}]+/gu) ?? [];
+  return containsTokenSequence(tokens, requestedTokens);
 }
 
 function supportsAll(
@@ -165,7 +194,9 @@ function supportsAll(
 
 function knownTraits(brief: RecommendationBrief): TraitName[] {
   return normalizedUnique([...(brief.traits ?? []), ...(brief.desiredTraits ?? [])])
-    .filter((trait): trait is TraitName => trait in TRAIT_SIGNALS);
+    .filter((trait): trait is TraitName =>
+      TRAIT_SIGNALS.has(trait as TraitName),
+    );
 }
 
 function matchedTraits(
@@ -173,7 +204,9 @@ function matchedTraits(
   traits: readonly TraitName[],
 ): TraitName[] {
   return traits.filter((trait) =>
-    TRAIT_SIGNALS[trait].some((signal) => hasSignal(family, signal)),
+    (TRAIT_SIGNALS.get(trait) ?? []).some((signal) =>
+      hasSignal(family, signal),
+    ),
   );
 }
 
@@ -185,7 +218,7 @@ function traitScore(
   const matches = matchedTraits(family, desired);
   const base = desired.length === 0 ? 50 : (matches.length / desired.length) * 100;
   const excluded = normalizedUnique(brief.excludedTraits).filter(
-    (trait): trait is TraitName => trait in TRAIT_SIGNALS,
+    (trait): trait is TraitName => TRAIT_SIGNALS.has(trait as TraitName),
   );
   const excludedMatches = matchedTraits(family, excluded);
 
@@ -194,6 +227,32 @@ function traitScore(
     excludedMatches,
     matches,
   };
+}
+
+function styleEvidenceRationale(family: FontSummary): string {
+  const hasClassification =
+    family.classification !== undefined &&
+    family.classification.trim().length > 0;
+  const hasWeights = family.weights !== undefined && family.weights.length > 0;
+  if (hasClassification && hasWeights) {
+    return "Use-case fit and legibility/style range use normalized classification and weight evidence.";
+  }
+  if (hasClassification) {
+    return "Use-case fit and legibility use normalized classification evidence; weight-range evidence is unavailable.";
+  }
+  if (hasWeights) {
+    return "Style-range scoring uses normalized weight evidence; classification evidence is unavailable.";
+  }
+  return "Classification and weight evidence unavailable; use-case and legibility/style scoring use controlled neutral fallbacks.";
+}
+
+function coverageRationale(brief: RecommendationBrief): string {
+  const scripts = canonicalUnique(brief.requiredScripts);
+  const languages = canonicalUnique(brief.requiredLanguages);
+  if (scripts.length === 0 && languages.length === 0) {
+    return "No explicit script or language requirement was supplied; coverage uses a neutral score.";
+  }
+  return `Required scripts (${scripts.join(", ") || "none"}) and languages (${languages.join(", ") || "none"}) are evidenced.`;
 }
 
 function useCaseScoreFor(
@@ -259,15 +318,38 @@ function legibilityAndRangeScore(family: FontSummary): number {
   return clampScore(base + rangeBonus);
 }
 
-function licenseScore(family: FontSummary): number {
-  switch (family.license.class) {
-    case "OFL":
+function licenseScore(
+  family: FontSummary,
+  preference: LicensePreference = "ofl-preferred",
+): number {
+  if (family.license.class === "AMBIGUOUS") {
+    return 0;
+  }
+  if (family.license.class === "OFL") {
+    return 100;
+  }
+  switch (preference) {
+    case "any":
       return 100;
-    case "ITF_FFL":
+    case "local-use-allowed":
+      return 85;
+    case "ofl-preferred":
       return 55;
-    case "AMBIGUOUS":
+    case "redistributable":
       return 0;
   }
+}
+
+function resolvedLicensePreference(
+  preference: LicensePreference | undefined,
+): LicensePreference {
+  if (preference === undefined) {
+    return "ofl-preferred";
+  }
+  if (!LICENSE_PREFERENCES.has(preference)) {
+    throw new RangeError("Unknown controlled license preference.");
+  }
+  return preference;
 }
 
 function evidenceScore(family: FontSummary): number {
@@ -291,12 +373,14 @@ function evidenceScore(family: FontSummary): number {
 
 function weightedTotal(scores: Omit<RecommendationScores, "total">): number {
   return clampScore(
-    scores.traitFit * SCORE_WEIGHTS.traitFit +
-      scores.useCaseFit * SCORE_WEIGHTS.useCaseFit +
-      scores.legibility * SCORE_WEIGHTS.legibility +
-      scores.scriptCoverage * SCORE_WEIGHTS.scriptCoverage +
-      scores.licenseFit * SCORE_WEIGHTS.licenseFit +
-      scores.evidenceCompleteness * SCORE_WEIGHTS.evidenceCompleteness,
+    scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
+      scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
+      scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
+      scores.scriptCoverage *
+        RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
+      scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
+      scores.evidenceCompleteness *
+        RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness,
   );
 }
 
@@ -331,6 +415,9 @@ export function scoreCandidate(
   family: FontSummary,
   brief: RecommendationBrief = {},
 ): ScoredRecommendation | null {
+  const licensePreference = resolvedLicensePreference(
+    brief.licensePreference,
+  );
   if (
     !supportsAll(family.scripts, brief.requiredScripts) ||
     !supportsAll(family.languages, brief.requiredLanguages)
@@ -339,13 +426,23 @@ export function scoreCandidate(
   }
 
   const traits = traitScore(family, brief);
+  const requestedTraits = knownTraits(brief);
+  const unmatchedTraits = requestedTraits.filter(
+    (trait) => !traits.matches.includes(trait),
+  );
   const license = licenseMessages(family);
+  const hasCoverageRequirement =
+    normalizedUnique(brief.requiredScripts).length > 0 ||
+    normalizedUnique(brief.requiredLanguages).length > 0;
   const components = {
     traitFit: traits.score,
     useCaseFit: useCaseScore(family, brief),
     legibility: legibilityAndRangeScore(family),
-    scriptCoverage: 100,
-    licenseFit: licenseScore(family),
+    scriptCoverage: hasCoverageRequirement ? 100 : 50,
+    licenseFit: licenseScore(
+      family,
+      licensePreference,
+    ),
     evidenceCompleteness: evidenceScore(family),
   };
   const risks = [
@@ -356,11 +453,17 @@ export function scoreCandidate(
     ...(license.risk === undefined ? [] : [license.risk]),
   ];
   const rationale = [
-    traits.matches.length === 0
-      ? "No controlled requested trait was evidenced; a neutral trait baseline was used."
-      : `Evidenced requested traits: ${traits.matches.join(", ")}.`,
-    `Use-case fit and legibility/style range were derived from normalized classification and weight evidence.`,
-    `Required script and language evidence is complete for this candidate.`,
+    requestedTraits.length === 0
+      ? "No controlled trait requirement was supplied; trait fit uses a neutral baseline."
+      : traits.matches.length === 0
+        ? `Requested traits not evidenced: ${unmatchedTraits.join(", ")}.`
+        : `Evidenced requested traits: ${traits.matches.join(", ")}.${
+            unmatchedTraits.length === 0
+              ? ""
+              : ` Requested traits not evidenced: ${unmatchedTraits.join(", ")}.`
+          }`,
+    styleEvidenceRationale(family),
+    coverageRationale(brief),
   ];
 
   return {
@@ -394,6 +497,7 @@ export function rankCandidates(
   candidates: readonly FontSummary[],
   brief: RecommendationBrief = {},
 ): ScoredRecommendation[] {
+  resolvedLicensePreference(brief.licensePreference);
   return candidates
     .map((family, index) => ({
       recommendation: scoreCandidate(family, brief),
@@ -437,15 +541,93 @@ function category(family: FontSummary): string {
   return "unresolved";
 }
 
-function averageWeight(family: FontSummary): number {
-  const weights = family.weights ?? [];
-  if (weights.length === 0) {
-    return 400;
-  }
-  return weights.reduce((total, weight) => total + weight, 0) / weights.length;
+interface WeightContrastAssessment {
+  readonly score: number;
+  readonly rationale: string;
+  readonly hierarchyAdvice: string;
 }
 
-function pairingScore(primary: FontSummary, secondary: FontSummary): number {
+function familyWeightRange(
+  family: FontSummary,
+): readonly [number, number] | null {
+  const weights = [...new Set(family.weights ?? [])].sort(
+    (left, right) => left - right,
+  );
+  const minimum = weights[0];
+  const maximum = weights.at(-1);
+  return minimum === undefined || maximum === undefined
+    ? null
+    : [minimum, maximum];
+}
+
+function weightContrast(
+  primary: FontSummary,
+  secondary: FontSummary,
+): WeightContrastAssessment {
+  const primaryRange = familyWeightRange(primary);
+  const secondaryRange = familyWeightRange(secondary);
+  if (primaryRange === null || secondaryRange === null) {
+    return {
+      score: 25,
+      rationale:
+        "Weight-range contrast is unresolved because one or both families lack weight evidence.",
+      hierarchyAdvice:
+        "Establish hierarchy with size, spacing, or style until both weight ranges are evidenced.",
+    };
+  }
+  const [primaryMinimum, primaryMaximum] = primaryRange;
+  const [secondaryMinimum, secondaryMaximum] = secondaryRange;
+  const primaryLabel = `${primaryMinimum}–${primaryMaximum}`;
+  const secondaryLabel = `${secondaryMinimum}–${secondaryMaximum}`;
+  const overlapStart = Math.max(primaryMinimum, secondaryMinimum);
+  const overlapEnd = Math.min(primaryMaximum, secondaryMaximum);
+  if (overlapStart > overlapEnd) {
+    const gap = overlapStart - overlapEnd;
+    return {
+      score: clampScore(70 + gap / 10),
+      rationale: `Weight ranges ${primaryLabel} and ${secondaryLabel} do not overlap (${gap}-unit gap).`,
+      hierarchyAdvice:
+        "Use the measured weight separation to reinforce primary and secondary hierarchy.",
+    };
+  }
+  const primarySpan = primaryMaximum - primaryMinimum;
+  const secondarySpan = secondaryMaximum - secondaryMinimum;
+  const overlapSpan = overlapEnd - overlapStart;
+  const smallerSpan = Math.min(primarySpan, secondarySpan);
+  const overlapRatio =
+    smallerSpan === 0 ? 1 : clampScore((overlapSpan / smallerSpan) * 100) / 100;
+  const unionSpan =
+    Math.max(primaryMaximum, secondaryMaximum) -
+    Math.min(primaryMinimum, secondaryMinimum);
+  const centerDistance =
+    Math.abs(
+      (primaryMinimum + primaryMaximum) / 2 -
+        (secondaryMinimum + secondaryMaximum) / 2,
+    );
+  const score =
+    unionSpan === 0
+      ? 0
+      : clampScore((1 - overlapRatio) * 60 + (centerDistance / unionSpan) * 40);
+  const fullyOverlap =
+    primaryMinimum === secondaryMinimum &&
+    primaryMaximum === secondaryMaximum;
+  return {
+    score,
+    rationale: fullyOverlap
+      ? `Weight ranges ${primaryLabel} and ${secondaryLabel} fully overlap; there is no weight-range contrast.`
+      : `Weight ranges ${primaryLabel} and ${secondaryLabel} overlap from ${overlapStart}–${overlapEnd}; measured weight contrast is ${Math.round(score)} of 100.`,
+    hierarchyAdvice:
+      score >= 50
+        ? "Use the measured weight separation to reinforce primary and secondary hierarchy."
+        : "Weight ranges overlap; establish hierarchy with size, spacing, or style rather than weight alone.",
+  };
+}
+
+function pairingScore(
+  primary: FontSummary,
+  secondary: FontSummary,
+  weightAssessment: WeightContrastAssessment,
+): number {
   const primaryCategory = category(primary);
   const secondaryCategory = category(secondary);
   const categoryContrast =
@@ -454,10 +636,7 @@ function pairingScore(primary: FontSummary, secondary: FontSummary): number {
       : primaryCategory === secondaryCategory
         ? 25
         : 90;
-  const weightContrast = clampScore(
-    30 + Math.abs(averageWeight(primary) - averageWeight(secondary)) / 4,
-  );
-  return clampScore(categoryContrast * 0.7 + weightContrast * 0.3);
+  return clampScore(categoryContrast * 0.7 + weightAssessment.score * 0.3);
 }
 
 function pairingLicenseRisks(
@@ -468,6 +647,16 @@ function pairingLicenseRisks(
     const risk = licenseMessages(family).risk;
     return risk === undefined ? [] : [`${family.name}: ${risk}`];
   });
+}
+
+function pairingPackagingWarnings(
+  primary: FontSummary,
+  secondary: FontSummary,
+): string[] {
+  return [primary, secondary].map(
+    (family) =>
+      `${family.name}: ${licenseMessages(family).packagingWarning}`,
+  );
 }
 
 function pairingCoverage(
@@ -522,14 +711,83 @@ function sharedCoverageRationale(coverage: SharedPairingCoverage): string {
   return [...evidenced, ...unresolved].join(" ");
 }
 
+function boundedPositiveInteger(
+  value: number | undefined,
+  fallback: number,
+  maximum: number,
+  label: string,
+): number {
+  const resolved = value ?? fallback;
+  if (
+    !Number.isFinite(resolved) ||
+    !Number.isInteger(resolved) ||
+    resolved < 1 ||
+    resolved > maximum
+  ) {
+    throw new RangeError(
+      `A finite positive integer ${label} no greater than ${maximum} is required.`,
+    );
+  }
+  return resolved;
+}
+
+function deduplicateCandidateIds(
+  candidates: readonly FontSummary[],
+): FontSummary[] {
+  const seenIds = new Set<string>();
+  return candidates.filter((candidate) => {
+    const normalizedId = normalize(candidate.id);
+    if (seenIds.has(normalizedId)) {
+      return false;
+    }
+    seenIds.add(normalizedId);
+    return true;
+  });
+}
+
+type OrderedPairing = RecommendedPairing & { readonly order: number };
+
+function compareOrderedPairings(
+  left: OrderedPairing,
+  right: OrderedPairing,
+): number {
+  const scoreDifference = right.score - left.score;
+  if (scoreDifference !== 0) return scoreDifference;
+  const primaryDifference = compareText(left.primary.name, right.primary.name);
+  if (primaryDifference !== 0) return primaryDifference;
+  const secondaryDifference = compareText(
+    left.secondary.name,
+    right.secondary.name,
+  );
+  return secondaryDifference === 0
+    ? left.order - right.order
+    : secondaryDifference;
+}
+
 export function recommendPairings(
   candidates: readonly FontSummary[],
   brief: RecommendationBrief = {},
+  options: PairingOptions = {},
 ): RecommendedPairing[] {
-  const eligible = rankCandidates(candidates, brief).map(
-    ({ family }) => family,
+  const limit = boundedPositiveInteger(
+    options.limit,
+    DEFAULT_PAIRING_LIMIT,
+    MAX_PAIRING_LIMIT,
+    "pairing limit",
   );
-  const pairings: Array<RecommendedPairing & { readonly order: number }> = [];
+  const candidatePoolLimit = boundedPositiveInteger(
+    options.candidatePoolLimit,
+    DEFAULT_PAIRING_CANDIDATE_POOL_LIMIT,
+    MAX_PAIRING_CANDIDATE_POOL_LIMIT,
+    "candidate pool limit",
+  );
+  const eligible = rankCandidates(
+    deduplicateCandidateIds(candidates),
+    brief,
+  )
+    .slice(0, candidatePoolLimit)
+    .map(({ family }) => family);
+  const pairings: OrderedPairing[] = [];
   let order = 0;
 
   for (let primaryIndex = 0; primaryIndex < eligible.length; primaryIndex += 1) {
@@ -546,34 +804,28 @@ export function recommendPairings(
       if (!shared.eligible) continue;
       const primaryCategory = category(primary);
       const secondaryCategory = category(secondary);
+      const weightAssessment = weightContrast(primary, secondary);
       pairings.push({
         primary,
         secondary,
-        score: pairingScore(primary, secondary),
-        hierarchyAdvice: `Use ${primary.name} for the primary voice and ${secondary.name} at a contrasting weight for supporting hierarchy.`,
-        contrastRationale: `${primaryCategory} versus ${secondaryCategory} category contrast, with weight-range separation, determines this score. ${sharedCoverageRationale(shared.coverage)}`,
+        score: pairingScore(primary, secondary, weightAssessment),
+        hierarchyAdvice: `${primary.name} remains the primary voice and ${secondary.name} the supporting voice. ${weightAssessment.hierarchyAdvice}`,
+        contrastRationale: `${primaryCategory} versus ${secondaryCategory} category contrast. ${weightAssessment.rationale} ${sharedCoverageRationale(shared.coverage)}`,
         risks: pairingLicenseRisks(primary, secondary),
         sharedCoverage: shared.coverage,
+        packagingWarnings: pairingPackagingWarnings(primary, secondary),
         order,
       });
       order += 1;
+      pairings.sort(compareOrderedPairings);
+      if (pairings.length > limit) {
+        pairings.pop();
+      }
     }
   }
 
   return pairings
-    .sort((left, right) => {
-      const scoreDifference = right.score - left.score;
-      if (scoreDifference !== 0) return scoreDifference;
-      const primaryDifference = compareText(left.primary.name, right.primary.name);
-      if (primaryDifference !== 0) return primaryDifference;
-      const secondaryDifference = compareText(
-        left.secondary.name,
-        right.secondary.name,
-      );
-      return secondaryDifference === 0
-        ? left.order - right.order
-        : secondaryDifference;
-    })
+    .sort(compareOrderedPairings)
     .map(({ order: _order, ...pairing }) => pairing);
 }
 
@@ -619,14 +871,32 @@ function normalizedAttributes(
   };
 }
 
-function licensingDifference(family: FontSummary): string {
+function licensingDifference(
+  family: FontSummary,
+  comparedFamilies: readonly FontSummary[],
+): string {
+  const otherClasses = [
+    ...new Set(
+      comparedFamilies
+        .filter((compared) => compared.id !== family.id)
+        .map((compared) => compared.license.class),
+    ),
+  ].sort(compareText);
+  if (
+    otherClasses.length === 1 &&
+    otherClasses[0] === family.license.class
+  ) {
+    return `Same ${family.license.class} license class as every compared family.`;
+  }
+  const comparedLabel =
+    otherClasses.length === 0 ? "no other license classes" : otherClasses.join(", ");
   switch (family.license.class) {
     case "OFL":
-      return "OFL: font software may be redistributed subject to the applicable OFL conditions.";
+      return `Compared ${comparedLabel} families, OFL permits redistribution subject to its conditions.`;
     case "ITF_FFL":
-      return "ITF_FFL: visual use may rank strongly, but font software is not redistributable.";
+      return `Compared ${comparedLabel} families, ITF_FFL font software is not redistributable.`;
     case "AMBIGUOUS":
-      return "AMBIGUOUS: packaging and redistribution are blocked pending authoritative evidence.";
+      return `Compared ${comparedLabel} families, AMBIGUOUS evidence blocks packaging and redistribution.`;
   }
 }
 
@@ -659,7 +929,7 @@ export function compareFamilies(
       ],
       unresolvedFields: unresolved,
       normalizedAttributes: normalizedAttributes(family),
-      licensingDifference: licensingDifference(family),
+      licensingDifference: licensingDifference(family, families),
     };
   });
 }

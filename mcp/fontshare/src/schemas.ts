@@ -5,6 +5,39 @@ const nonBlankString = z
   .string()
   .refine((value) => value.trim().length > 0, "String must not be blank");
 
+function canonicalMetadataText(value: string): string {
+  return value
+    .normalize("NFC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .split(/([\s-]+)/)
+    .map((part) =>
+      /^[\s-]+$/.test(part)
+        ? part
+        : `${part.charAt(0).toUpperCase()}${part.slice(1)}`,
+    )
+    .join("");
+}
+
+function compareCanonicalText(left: string, right: string): number {
+  const normalizedLeft = left.toLowerCase();
+  const normalizedRight = right.toLowerCase();
+  if (normalizedLeft < normalizedRight) return -1;
+  if (normalizedLeft > normalizedRight) return 1;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function isCanonicalMetadataList(values: readonly string[]): boolean {
+  const expected = [
+    ...new Set(values.map((value) => canonicalMetadataText(value))),
+  ].sort(compareCanonicalText);
+  return (
+    expected.length === values.length &&
+    expected.every((value, index) => value === values[index])
+  );
+}
+
 function isHttpsUrl(value: string): boolean {
   try {
     return new URL(value).protocol === "https:";
@@ -331,6 +364,22 @@ export const GetFontFamilyResultSchema = z
     }
   });
 
+export const RECOMMENDATION_SCORE_WEIGHTS = Object.freeze({
+  traitFit: 0.35,
+  useCaseFit: 0.2,
+  legibility: 0.15,
+  scriptCoverage: 0.15,
+  licenseFit: 0.1,
+  evidenceCompleteness: 0.05,
+});
+
+export const LicensePreferenceSchema = z.enum([
+  "any",
+  "redistributable",
+  "ofl-preferred",
+  "local-use-allowed",
+]);
+
 export const RecommendationScoresSchema = z
   .object({
     traitFit: z.number().min(0).max(100),
@@ -341,7 +390,25 @@ export const RecommendationScoresSchema = z
     evidenceCompleteness: z.number().min(0).max(100),
     total: z.number().min(0).max(100),
   })
-  .strict();
+  .strict()
+  .superRefine((scores, context) => {
+    const expectedTotal =
+      scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
+      scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
+      scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
+      scores.scriptCoverage *
+        RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
+      scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
+      scores.evidenceCompleteness *
+        RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness;
+    if (Math.abs(scores.total - expectedTotal) > 0.005) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["total"],
+        message: "total must equal the exported weighted component formula",
+      });
+    }
+  });
 
 export const FontRecommendationSchema = z
   .object({
@@ -360,15 +427,63 @@ export const RecommendFontsResultSchema = z
   })
   .strict();
 
+const prominentLicenseWarning =
+  /ambiguous|block(?:ed|ing)?|do not (?:package|redistribute)|not redistributable|redistribution (?:is )?restricted/i;
+
+export const EngineFontRecommendationSchema = z
+  .object({
+    family: FontSummarySchema,
+    scores: RecommendationScoresSchema,
+    rationale: z.array(normalizedText).min(1),
+    risks: z.array(normalizedText),
+    packagingWarning: normalizedText,
+  })
+  .strict()
+  .superRefine((recommendation, context) => {
+    if (
+      recommendation.family.license.class !== "OFL" &&
+      (!prominentLicenseWarning.test(recommendation.packagingWarning) ||
+        !recommendation.risks.some((risk) =>
+          prominentLicenseWarning.test(risk),
+        ))
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["packagingWarning"],
+        message:
+          "restrictive or ambiguous licenses require a prominent packaging warning and risk",
+      });
+    }
+  });
+
+export const EngineRecommendFontsResultSchema = z
+  .object({
+    recommendations: z.array(EngineFontRecommendationSchema),
+    ...warningsField,
+  })
+  .strict();
+
 export const SharedPairingCoverageSchema = z
   .object({
     scripts: z.array(normalizedText),
     languages: z.array(normalizedText),
     unresolvedFields: z.array(normalizedText),
   })
-  .strict();
+  .strict()
+  .superRefine((coverage, context) => {
+    (["scripts", "languages"] as const).forEach((field) => {
+      if (!isCanonicalMetadataList(coverage[field])) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message:
+            "shared coverage must be NFC-normalized, canonical, unique, and sorted",
+        });
+      }
+    });
+  });
 
-export const FontPairingSchema = z
+const FontPairingObjectSchema = z
   .object({
     primary: FontSummarySchema,
     secondary: FontSummarySchema,
@@ -377,8 +492,11 @@ export const FontPairingSchema = z
     contrastRationale: normalizedText,
     risks: z.array(normalizedText),
     sharedCoverage: SharedPairingCoverageSchema.optional(),
+    packagingWarnings: z.array(normalizedText).optional(),
   })
-  .strict()
+  .strict();
+
+export const FontPairingSchema = FontPairingObjectSchema
   .superRefine((pairing, context) => {
     if (pairing.primary.id === pairing.secondary.id) {
       context.addIssue({
@@ -392,6 +510,44 @@ export const FontPairingSchema = z
 export const RecommendPairingsResultSchema = z
   .object({
     pairings: z.array(FontPairingSchema),
+    ...warningsField,
+  })
+  .strict();
+
+export const EngineFontPairingSchema = FontPairingObjectSchema.extend({
+  sharedCoverage: SharedPairingCoverageSchema,
+  packagingWarnings: z.array(normalizedText).min(1),
+})
+  .strict()
+  .superRefine((pairing, context) => {
+    if (pairing.primary.id === pairing.secondary.id) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["secondary", "id"],
+        message: "primary and secondary families must be distinct",
+      });
+    }
+    if (
+      [pairing.primary, pairing.secondary].some(
+        (family) => family.license.class !== "OFL",
+      ) &&
+      (!pairing.packagingWarnings.some((warning) =>
+        prominentLicenseWarning.test(warning),
+      ) ||
+        !pairing.risks.some((risk) => prominentLicenseWarning.test(risk)))
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["packagingWarnings"],
+        message:
+          "restrictive or ambiguous pairings require prominent packaging warnings and risks",
+      });
+    }
+  });
+
+export const EngineRecommendPairingsResultSchema = z
+  .object({
+    pairings: z.array(EngineFontPairingSchema),
     ...warningsField,
   })
   .strict();
@@ -413,7 +569,30 @@ export const NormalizedComparisonAttributesSchema = z
     scripts: z.array(normalizedText),
     languages: z.array(normalizedText),
   })
-  .strict();
+  .strict()
+  .superRefine((attributes, context) => {
+    if (
+      attributes.classification !== null &&
+      attributes.classification !==
+        canonicalMetadataText(attributes.classification)
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["classification"],
+        message: "classification must use canonical normalized form",
+      });
+    }
+    (["scripts", "languages"] as const).forEach((field) => {
+      if (!isCanonicalMetadataList(attributes[field])) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message:
+            "comparison coverage must be NFC-normalized, canonical, unique, and sorted",
+        });
+      }
+    });
+  });
 
 export const FontComparisonSchema = z
   .object({
@@ -437,6 +616,39 @@ export const CompareFontsResultSchema = z
   .superRefine((result, context) => {
     const seenFamilyIds = new Set<string>();
 
+    result.comparisons.forEach((comparison, index) => {
+      if (seenFamilyIds.has(comparison.family.id)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["comparisons", index, "family", "id"],
+          message: "comparison family IDs must be unique",
+        });
+      }
+      seenFamilyIds.add(comparison.family.id);
+    });
+  });
+
+export const EngineFontComparisonSchema = z
+  .object({
+    family: FontSummarySchema,
+    suitabilityScore: z.number().min(0).max(100),
+    strengths: z.array(normalizedText),
+    risks: z.array(normalizedText),
+    unresolvedFields: z.array(normalizedText),
+    normalizedAttributes: NormalizedComparisonAttributesSchema,
+    licensingDifference: normalizedText,
+  })
+  .strict();
+
+export const EngineCompareFontsResultSchema = z
+  .object({
+    comparisons: z.array(EngineFontComparisonSchema).min(2).max(5),
+    intendedWordmark: normalizedText.optional(),
+    ...warningsField,
+  })
+  .strict()
+  .superRefine((result, context) => {
+    const seenFamilyIds = new Set<string>();
     result.comparisons.forEach((comparison, index) => {
       if (seenFamilyIds.has(comparison.family.id)) {
         context.addIssue({
@@ -572,11 +784,22 @@ export type GetFontFamilyResult = z.infer<typeof GetFontFamilyResultSchema>;
 export type RecommendationScores = z.infer<
   typeof RecommendationScoresSchema
 >;
+export type LicensePreference = z.infer<typeof LicensePreferenceSchema>;
 export type FontRecommendation = z.infer<typeof FontRecommendationSchema>;
+export type EngineFontRecommendation = z.infer<
+  typeof EngineFontRecommendationSchema
+>;
+export type EngineRecommendFontsResult = z.infer<
+  typeof EngineRecommendFontsResultSchema
+>;
 export type RecommendFontsResult = z.infer<
   typeof RecommendFontsResultSchema
 >;
 export type FontPairing = z.infer<typeof FontPairingSchema>;
+export type EngineFontPairing = z.infer<typeof EngineFontPairingSchema>;
+export type EngineRecommendPairingsResult = z.infer<
+  typeof EngineRecommendPairingsResultSchema
+>;
 export type SharedPairingCoverage = z.infer<
   typeof SharedPairingCoverageSchema
 >;
@@ -584,6 +807,12 @@ export type RecommendPairingsResult = z.infer<
   typeof RecommendPairingsResultSchema
 >;
 export type FontComparison = z.infer<typeof FontComparisonSchema>;
+export type EngineFontComparison = z.infer<
+  typeof EngineFontComparisonSchema
+>;
+export type EngineCompareFontsResult = z.infer<
+  typeof EngineCompareFontsResultSchema
+>;
 export type NormalizedComparisonAttributes = z.infer<
   typeof NormalizedComparisonAttributesSchema
 >;

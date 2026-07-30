@@ -2,14 +2,21 @@ import { describe, expect, it } from "vitest";
 
 import {
   compareFamilies,
+  DEFAULT_PAIRING_LIMIT,
   rankCandidates,
   recommendPairings,
   scoreCandidate,
 } from "../../src/recommendations/score.js";
 import {
   CompareFontsResultSchema,
+  EngineCompareFontsResultSchema,
+  EngineRecommendFontsResultSchema,
+  EngineRecommendPairingsResultSchema,
+  LicensePreferenceSchema,
+  RECOMMENDATION_SCORE_WEIGHTS,
   RecommendFontsResultSchema,
   RecommendPairingsResultSchema,
+  RecommendationScoresSchema,
   type FontSummary,
 } from "../../src/schemas.js";
 
@@ -54,13 +61,23 @@ describe("scoreCandidate", () => {
 
     expect(recommendation).not.toBeNull();
     const scores = recommendation!.scores;
+    expect(RECOMMENDATION_SCORE_WEIGHTS).toEqual({
+      traitFit: 0.35,
+      useCaseFit: 0.2,
+      legibility: 0.15,
+      scriptCoverage: 0.15,
+      licenseFit: 0.1,
+      evidenceCompleteness: 0.05,
+    });
     expect(scores.total).toBe(
-      scores.traitFit * 0.35 +
-        scores.useCaseFit * 0.2 +
-        scores.legibility * 0.15 +
-        scores.scriptCoverage * 0.15 +
-        scores.licenseFit * 0.1 +
-        scores.evidenceCompleteness * 0.05,
+      scores.traitFit * RECOMMENDATION_SCORE_WEIGHTS.traitFit +
+        scores.useCaseFit * RECOMMENDATION_SCORE_WEIGHTS.useCaseFit +
+        scores.legibility * RECOMMENDATION_SCORE_WEIGHTS.legibility +
+        scores.scriptCoverage *
+          RECOMMENDATION_SCORE_WEIGHTS.scriptCoverage +
+        scores.licenseFit * RECOMMENDATION_SCORE_WEIGHTS.licenseFit +
+        scores.evidenceCompleteness *
+          RECOMMENDATION_SCORE_WEIGHTS.evidenceCompleteness,
     );
   });
 
@@ -110,6 +127,23 @@ describe("scoreCandidate", () => {
     ).toBe(0);
   });
 
+  it.each(["Serifed", "Monolithic Sansation", "Software Roundedness"])(
+    "does not infer taxonomy traits from substrings in %s",
+    (classification) => {
+      const candidate = family({
+        id: classification.toLowerCase().replace(/\s+/g, "-"),
+        name: classification,
+        classification,
+      });
+
+      expect(
+        scoreCandidate(candidate, {
+          traits: ["editorial", "friendly", "technical"],
+        })!.scores.traitFit,
+      ).toBe(0);
+    },
+  );
+
   it("keeps a strong ITF FFL candidate eligible but warns against redistribution", () => {
     const candidate = family({
       id: "satoshi",
@@ -148,6 +182,56 @@ describe("scoreCandidate", () => {
     expect(result.scores.licenseFit).toBe(0);
     expect(result.packagingWarning).toMatch(/blocked/i);
     expect(result.risks.join(" ")).toMatch(/ambiguous/i);
+  });
+
+  it("scores license fit against a controlled license preference without weakening warnings", () => {
+    const candidate = family({
+      id: "preference-itf",
+      name: "Preference ITF",
+      license: {
+        class: "ITF_FFL",
+        sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
+        ambiguous: false,
+        redistributable: false,
+      },
+    });
+    const any = scoreCandidate(candidate, { licensePreference: "any" })!;
+    const local = scoreCandidate(candidate, {
+      licensePreference: "local-use-allowed",
+    })!;
+    const preferred = scoreCandidate(candidate, {
+      licensePreference: "ofl-preferred",
+    })!;
+    const redistributable = scoreCandidate(candidate, {
+      licensePreference: "redistributable",
+    })!;
+
+    expect(any.scores.licenseFit).toBe(100);
+    expect(local.scores.licenseFit).toBeGreaterThan(
+      preferred.scores.licenseFit,
+    );
+    expect(preferred.scores.licenseFit).toBeGreaterThan(
+      redistributable.scores.licenseFit,
+    );
+    expect(redistributable.scores.licenseFit).toBe(0);
+    expect(any.packagingWarning).toEqual(redistributable.packagingWarning);
+    expect(any.risks).toEqual(redistributable.risks);
+  });
+
+  it("exposes a finite license preference vocabulary", () => {
+    expect(
+      ["any", "redistributable", "ofl-preferred", "local-use-allowed"].map(
+        (value) => LicensePreferenceSchema.parse(value),
+      ),
+    ).toHaveLength(4);
+    expect(LicensePreferenceSchema.safeParse("ignore-license").success).toBe(
+      false,
+    );
+    expect(() =>
+      scoreCandidate(family({ id: "invalid-pref", name: "Invalid Pref" }), {
+        licensePreference: "ignore-license",
+      } as never),
+    ).toThrow(/license preference/i);
   });
 
   it("derives evidence completeness only from present normalized fields", () => {
@@ -199,6 +283,89 @@ describe("scoreCandidate", () => {
       expect(value).toBeGreaterThanOrEqual(0);
       expect(value).toBeLessThanOrEqual(100);
     }
+  });
+
+  it.each(["constructor", "__proto__", "toString"])(
+    "treats inherited-looking trait key %s as unknown",
+    (hostileTrait) => {
+      const candidate = family({ id: hostileTrait, name: hostileTrait });
+      const baseline = scoreCandidate(candidate)!;
+      const hostile = scoreCandidate(candidate, {
+        traits: [hostileTrait],
+        excludedTraits: [hostileTrait],
+      })!;
+
+      expect(hostile.scores).toEqual(baseline.scores);
+      expect(hostile.risks.join(" ")).not.toMatch(/excluded trait/i);
+    },
+  );
+
+  it("reports unmatched controlled traits instead of calling them neutral", () => {
+    const result = scoreCandidate(
+      family({
+        id: "sentient-unmatched",
+        name: "Sentient Unmatched",
+        classification: "Serif",
+      }),
+      { traits: ["geometric"] },
+    )!;
+
+    expect(result.scores.traitFit).toBe(0);
+    expect(result.rationale.join(" ")).toMatch(
+      /requested traits? not evidenced: geometric/i,
+    );
+    expect(result.rationale.join(" ")).not.toMatch(/neutral trait/i);
+  });
+
+  it("uses an explicit neutral coverage score when no coverage is required", () => {
+    const result = scoreCandidate(
+      family({
+        id: "no-coverage-evidence",
+        name: "No Coverage Evidence",
+        scripts: undefined,
+        languages: undefined,
+      }),
+    )!;
+
+    expect(result.scores.scriptCoverage).toBe(50);
+    expect(result.rationale.join(" ")).toMatch(
+      /no explicit script or language requirement.*neutral/i,
+    );
+    expect(result.rationale.join(" ")).not.toMatch(/coverage.*complete/i);
+  });
+
+  it("names only classification and weight evidence that actually informed style scoring", () => {
+    const result = scoreCandidate(
+      family({
+        id: "missing-style-evidence",
+        name: "Missing Style Evidence",
+        classification: undefined,
+        weights: undefined,
+      }),
+      { useCases: ["wordmark"] },
+    )!;
+
+    expect(result.rationale.join(" ")).toMatch(
+      /classification and weight evidence unavailable/i,
+    );
+    expect(result.rationale.join(" ")).not.toMatch(
+      /derived from normalized classification and weight evidence/i,
+    );
+  });
+
+  it("states when explicit coverage requirements are satisfied", () => {
+    const result = scoreCandidate(
+      family({ id: "covered", name: "Covered" }),
+      {
+        requiredScripts: ["latin"],
+        requiredLanguages: ["english"],
+      },
+    )!;
+
+    expect(result.scores.scriptCoverage).toBe(100);
+    expect(result.rationale.join(" ")).toMatch(
+      /required scripts.*latin.*languages.*english.*evidenced/i,
+    );
   });
 });
 
@@ -323,6 +490,66 @@ describe("recommendPairings", () => {
     expect(pair!.contrastRationale).toMatch(/sans versus serif/i);
   });
 
+  it("measures identical weight ranges without claiming weight contrast", () => {
+    const primary = family({
+      id: "same-range-a",
+      name: "Same Range A",
+      classification: "Sans",
+      weights: [400, 700],
+    });
+    const secondary = family({
+      id: "same-range-b",
+      name: "Same Range B",
+      classification: "Serif",
+      weights: [400, 700],
+    });
+    const [pair] = recommendPairings([primary, secondary]);
+
+    expect(pair!.contrastRationale).toMatch(
+      /400–700.*400–700.*fully overlap.*no weight-range contrast/i,
+    );
+    expect(pair!.hierarchyAdvice).not.toMatch(/contrasting weight/i);
+    expect(pair!.hierarchyAdvice).toMatch(/size|spacing|style/i);
+  });
+
+  it("rewards and explains genuinely separated weight ranges", () => {
+    const light = family({
+      id: "light-range",
+      name: "Light Range",
+      classification: "Sans",
+      weights: [100, 200],
+    });
+    const heavy = family({
+      id: "heavy-range",
+      name: "Heavy Range",
+      classification: "Serif",
+      weights: [800, 900],
+    });
+    const same = family({
+      id: "same-light-range",
+      name: "Same Light Range",
+      classification: "Serif",
+      weights: [100, 200],
+    });
+    const pairs = recommendPairings([light, heavy, same]);
+    const separated = pairs.find(
+      ({ primary, secondary }) =>
+        new Set([primary.id, secondary.id]).has("light-range") &&
+        new Set([primary.id, secondary.id]).has("heavy-range"),
+    )!;
+    const overlapping = pairs.find(
+      ({ primary, secondary }) =>
+        new Set([primary.id, secondary.id]).has("light-range") &&
+        new Set([primary.id, secondary.id]).has("same-light-range"),
+    )!;
+
+    expect(separated.score).toBeGreaterThan(overlapping.score);
+    expect(separated.contrastRationale).toMatch(
+      /100–200.*800–900.*do not overlap/i,
+    );
+    expect(separated.hierarchyAdvice).toMatch(/weight separation/i);
+  });
+
   it("rejects pairs with evidenced but disjoint script or language coverage", () => {
     const disjoint = family({
       id: "disjoint",
@@ -383,6 +610,55 @@ describe("recommendPairings", () => {
       "languages",
     ]);
     expect(pair!.contrastRationale).toMatch(/coverage unresolved/i);
+  });
+
+  it("NFC-normalizes shared coverage and deduplicates candidate IDs", () => {
+    const decomposed = family({
+      id: "nfc-primary",
+      name: "NFC Primary",
+      scripts: ["Lati\u0301n"],
+      languages: ["Espan\u0303ol"],
+    });
+    const duplicate = family({
+      ...decomposed,
+      name: "Duplicate NFC Primary",
+    });
+    const composed = family({
+      id: "nfc-secondary",
+      name: "NFC Secondary",
+      classification: "Serif",
+      scripts: ["Latín"],
+      languages: ["Español"],
+    });
+    const pairings = recommendPairings([decomposed, duplicate, composed]);
+
+    expect(pairings).toHaveLength(1);
+    expect(pairings[0]!.sharedCoverage).toMatchObject({
+      scripts: ["Latín"],
+      languages: ["Español"],
+    });
+  });
+
+  it("bounds a 100+ candidate catalogue to a deterministic requested top-k", () => {
+    const candidates = Array.from({ length: 120 }, (_, index) =>
+      family({
+        id: `bounded-${index.toString().padStart(3, "0")}`,
+        name: `Bounded ${index.toString().padStart(3, "0")}`,
+        classification: index % 2 === 0 ? "Sans" : "Serif",
+        weights: index % 3 === 0 ? [100, 300] : [500, 900],
+      }),
+    );
+    const options = { limit: 7, candidatePoolLimit: 20 };
+
+    const first = recommendPairings(candidates, {}, options);
+    const second = recommendPairings(candidates, {}, options);
+
+    expect(first).toHaveLength(7);
+    expect(first).toEqual(second);
+    expect(recommendPairings(candidates)).toHaveLength(DEFAULT_PAIRING_LIMIT);
+    expect(() =>
+      recommendPairings(candidates, {}, { limit: Number.POSITIVE_INFINITY }),
+    ).toThrow(/finite.*limit/i);
   });
 });
 
@@ -457,5 +733,174 @@ describe("compareFamilies", () => {
     });
     expect(reorderedAttributes).toEqual(noisyAttributes);
     expect(noisy).toEqual(original);
+  });
+
+  it("NFC-normalizes comparison coverage values", () => {
+    const decomposed = family({
+      id: "comparison-nfc",
+      name: "Comparison NFC",
+      scripts: ["Lati\u0301n", "Latín"],
+      languages: ["Espan\u0303ol", "Español"],
+    });
+    const attributes = compareFamilies([decomposed, second])[0]!
+      .normalizedAttributes;
+
+    expect(attributes.scripts).toEqual(["Latín"]);
+    expect(attributes.languages).toEqual(["Español"]);
+  });
+
+  it("describes each license relative to the compared families", () => {
+    const comparisons = compareFamilies([first, second]);
+
+    expect(comparisons[0]!.licensingDifference).toMatch(
+      /compared ITF_FFL.*OFL.*redistribut/i,
+    );
+    expect(comparisons[1]!.licensingDifference).toMatch(
+      /compared OFL.*ITF_FFL.*not redistributable/i,
+    );
+    const sameClass = compareFamilies([
+      first,
+      family({ id: "third-ofl", name: "Third OFL" }),
+    ]);
+    expect(sameClass[0]!.licensingDifference).toMatch(
+      /same OFL license class/i,
+    );
+  });
+});
+
+describe("strict deterministic-engine result contracts", () => {
+  const ofl = family({ id: "schema-ofl", name: "Schema OFL" });
+  const itf = family({
+    id: "schema-itf",
+    name: "Schema ITF",
+    classification: "Serif",
+    license: {
+      class: "ITF_FFL",
+      sourceUrl: "https://www.fontshare.com/licenses/itf-ffl",
+      ambiguous: false,
+      redistributable: false,
+    },
+  });
+
+  it("rejects a total inconsistent with the exported weighted formula", () => {
+    const scores = scoreCandidate(ofl)!.scores;
+
+    expect(RecommendationScoresSchema.safeParse(scores).success).toBe(true);
+    expect(
+      RecommendationScoresSchema.safeParse({
+        ...scores,
+        total: scores.total + 0.004,
+      }).success,
+    ).toBe(true);
+    expect(
+      RecommendationScoresSchema.safeParse({
+        ...scores,
+        total: scores.total + 0.01,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires engine recommendation packaging fields and prominent restrictive warnings", () => {
+    const recommendation = scoreCandidate(itf)!;
+
+    expect(
+      EngineRecommendFontsResultSchema.safeParse({
+        recommendations: [recommendation],
+        warnings: [],
+      }).success,
+    ).toBe(true);
+    const { packagingWarning: _warning, ...missingWarning } = recommendation;
+    expect(
+      EngineRecommendFontsResultSchema.safeParse({
+        recommendations: [missingWarning],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      EngineRecommendFontsResultSchema.safeParse({
+        recommendations: [
+          { ...recommendation, packagingWarning: "Fine.", risks: [] },
+        ],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires shared coverage, packaging warnings, and restrictive risks for engine pairings", () => {
+    const [pairing] = recommendPairings([ofl, itf]);
+
+    expect(
+      EngineRecommendPairingsResultSchema.safeParse({
+        pairings: [pairing],
+        warnings: [],
+      }).success,
+    ).toBe(true);
+    const {
+      sharedCoverage: _coverage,
+      packagingWarnings: _packaging,
+      ...incomplete
+    } = pairing!;
+    expect(
+      EngineRecommendPairingsResultSchema.safeParse({
+        pairings: [incomplete],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      EngineRecommendPairingsResultSchema.safeParse({
+        pairings: [{ ...pairing!, risks: [], packagingWarnings: ["Fine."] }],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      EngineRecommendPairingsResultSchema.safeParse({
+        pairings: [
+          {
+            ...pairing!,
+            sharedCoverage: {
+              ...pairing!.sharedCoverage,
+              scripts: ["latin", "Latin"],
+            },
+          },
+        ],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires normalized and licensing comparison fields for engine results", () => {
+    const comparisons = compareFamilies([ofl, itf]);
+    expect(
+      EngineCompareFontsResultSchema.safeParse({
+        comparisons,
+        warnings: [],
+      }).success,
+    ).toBe(true);
+    const {
+      normalizedAttributes: _attributes,
+      licensingDifference: _licensing,
+      ...incomplete
+    } = comparisons[0]!;
+    expect(
+      EngineCompareFontsResultSchema.safeParse({
+        comparisons: [incomplete, comparisons[1]],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      EngineCompareFontsResultSchema.safeParse({
+        comparisons: [
+          {
+            ...comparisons[0]!,
+            normalizedAttributes: {
+              ...comparisons[0]!.normalizedAttributes,
+              scripts: ["latin", "Latin"],
+            },
+          },
+          comparisons[1],
+        ],
+        warnings: [],
+      }).success,
+    ).toBe(false);
   });
 });
