@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import fontkit from "fontkit";
+import { create as createFont } from "fontkit";
 import sharp from "sharp";
 
 import { FontshareError } from "../errors.js";
@@ -276,7 +276,7 @@ export async function renderSpecimen(
     const load =
       dependencies.loadFont ??
       ((bytes: Uint8Array) =>
-        fontkit.create(Buffer.from(bytes)) as unknown as RenderFont);
+        createFont(Buffer.from(bytes)) as unknown as RenderFont);
     const font = load(fontBytes);
     const svg = makeSvg(
       font,

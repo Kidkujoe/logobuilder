@@ -9,7 +9,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest",
-    "check": "tsc --noEmit -p tsconfig.check.json"
+    "check": "tsc --noEmit -p tsconfig.check.json",
+    "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",

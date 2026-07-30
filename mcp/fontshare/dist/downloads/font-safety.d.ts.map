@@ -1,0 +1,1 @@
+{"version":3,"file":"font-safety.d.ts","sourceRoot":"","sources":["../../src/downloads/font-safety.ts"],"names":[],"mappings":"AAQA,MAAM,MAAM,UAAU,GAAG,KAAK,GAAG,KAAK,GAAG,MAAM,GAAG,OAAO,CAAC;AAE1D,eAAO,MAAM,qBAAqB,QAAmB,CAAC;AAorBtD;;;GAGG;AACH,wBAAgB,gBAAgB,CAC9B,KAAK,EAAE,UAAU,EACjB,QAAQ,SAAwB,GAC/B,UAAU,CAsCZ;AAED,wBAAgB,MAAM,CAAC,KAAK,EAAE,UAAU,GAAG,MAAM,CAEhD"}
