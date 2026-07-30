@@ -280,6 +280,12 @@ function comparisonToken(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+function normalizedAxisTag(value: string): string | undefined {
+  return /^[A-Za-z0-9]{4}$/.test(value)
+    ? value.normalize("NFKC").toLowerCase()
+    : undefined;
+}
+
 function styleMatchesFile(
   style: FontStyle,
   archiveName: string,
@@ -547,15 +553,50 @@ function assertSelectedStyleSemantics(
     );
   }
   if (style.axes !== undefined) {
+    const decodedByNormalizedTag = new Map<
+      string,
+      DecodedFontSemantics["axes"][string]
+    >();
+    let decodedTagsAreExact = true;
+    for (const [tag, axis] of decodedAxes) {
+      const normalizedTag = normalizedAxisTag(tag);
+      if (
+        normalizedTag === undefined ||
+        decodedByNormalizedTag.has(normalizedTag)
+      ) {
+        decodedTagsAreExact = false;
+        break;
+      }
+      decodedByNormalizedTag.set(normalizedTag, axis);
+    }
+    const expectedTags = new Set<string>();
     const axesAgree =
+      decodedTagsAreExact &&
       decodedAxes.length === style.axes.length &&
       style.axes.every((axis) => {
-        const decoded = semantics.axes[axis.tag];
+        const normalizedTag = normalizedAxisTag(axis.tag);
+        if (
+          normalizedTag === undefined ||
+          expectedTags.has(normalizedTag)
+        ) {
+          return false;
+        }
+        expectedTags.add(normalizedTag);
+        const decoded = decodedByNormalizedTag.get(normalizedTag);
         return (
           decoded !== undefined &&
+          Number.isFinite(axis.min) &&
+          Number.isFinite(axis.default) &&
+          Number.isFinite(axis.max) &&
+          Number.isFinite(decoded.min) &&
+          Number.isFinite(decoded.default) &&
+          Number.isFinite(decoded.max) &&
           decoded.min === axis.min &&
-          decoded.default === axis.default &&
-          decoded.max === axis.max
+          decoded.max === axis.max &&
+          axis.min <= axis.default &&
+          axis.default <= axis.max &&
+          axis.min <= decoded.default &&
+          decoded.default <= axis.max
         );
       });
     if (!axesAgree) {

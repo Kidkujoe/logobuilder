@@ -1392,6 +1392,217 @@ describe("downloadFont extraction and placement", () => {
     ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
   });
 
+  it("accepts Poppins variable axes whose verified defaults differ within the same exact range", async () => {
+    const projectRoot = await projectDirectory();
+    const selectedFamily = family({
+      id: "poppins",
+      name: "Poppins",
+      familyUrl: "https://www.fontshare.com/fonts/poppins",
+      styles: [
+        {
+          id: "poppins-variable",
+          name: "Variable",
+          slant: "normal",
+          variable: true,
+          axes: [
+            {
+              tag: "WGHT",
+              name: "Weight",
+              min: 100,
+              default: 660,
+              max: 900,
+            },
+          ],
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/poppins",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: selectedFamily,
+          styleIds: ["poppins-variable"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              zip([
+                {
+                  name: "Poppins-Variable.ttf",
+                  bytes: validTtf({
+                    familyName: "Poppins Variable",
+                    styleName: "Regular",
+                    fullName: "Poppins Variable",
+                    postscriptName: "Poppins-Variable",
+                    axis: {
+                      tag: "wght",
+                      name: "Weight",
+                      min: 100,
+                      default: 100,
+                      max: 900,
+                    },
+                  }),
+                },
+                {
+                  name: "OFL.txt",
+                  bytes: new TextEncoder().encode(OFL_NOTICE_TEXT),
+                },
+              ]),
+              "https://api.fontshare.com/v2/fonts/download/poppins",
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).resolves.toEqual(expect.objectContaining({ alreadyPresent: false }));
+  });
+
+  it.each([
+    {
+      label: "tag mismatch",
+      decodedAxis: {
+        tag: "wdth",
+        name: "Width",
+        min: 100,
+        default: 100,
+        max: 900,
+      },
+    },
+    {
+      label: "range mismatch",
+      decodedAxis: {
+        tag: "wght",
+        name: "Weight",
+        min: 200,
+        default: 200,
+        max: 900,
+      },
+    },
+    {
+      label: "decoded default outside the verified range",
+      decodedAxis: {
+        tag: "wght",
+        name: "Weight",
+        min: 100,
+        default: 950,
+        max: 900,
+      },
+    },
+  ])("rejects a Poppins variable axis $label", async ({ decodedAxis }) => {
+    const projectRoot = await projectDirectory();
+    const selectedFamily = family({
+      id: "poppins",
+      name: "Poppins",
+      familyUrl: "https://www.fontshare.com/fonts/poppins",
+      styles: [
+        {
+          id: "poppins-variable",
+          name: "Variable",
+          slant: "normal",
+          variable: true,
+          axes: [
+            {
+              tag: "wght",
+              name: "Weight",
+              min: 100,
+              default: 660,
+              max: 900,
+            },
+          ],
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/poppins",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: selectedFamily,
+          styleIds: ["poppins-variable"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch: async () =>
+            archiveResponse(
+              zip([
+                {
+                  name: "Poppins-Variable.ttf",
+                  bytes: validTtf({
+                    familyName: "Poppins Variable",
+                    styleName: "Regular",
+                    fullName: "Poppins Variable",
+                    postscriptName: "Poppins-Variable",
+                    axis: decodedAxis,
+                  }),
+                },
+              ]),
+              "https://api.fontshare.com/v2/fonts/download/poppins",
+            ),
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+  });
+
+  it.each([
+    { label: "outside its range", value: 950 },
+    { label: "nonfinite", value: Number.POSITIVE_INFINITY },
+  ])("rejects an API axis default that is $label", async ({ value }) => {
+    const projectRoot = await projectDirectory();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const selectedFamily = family({
+      id: "poppins",
+      name: "Poppins",
+      familyUrl: "https://www.fontshare.com/fonts/poppins",
+      styles: [
+        {
+          id: "poppins-variable",
+          name: "Variable",
+          slant: "normal",
+          variable: true,
+          axes: [
+            {
+              tag: "wght",
+              name: "Weight",
+              min: 100,
+              default: value,
+              max: 900,
+            },
+          ],
+          formats: ["ttf"],
+          downloadUrl:
+            "https://api.fontshare.com/v2/fonts/download/poppins",
+        },
+      ],
+    });
+
+    await expect(
+      downloadFont(
+        {
+          family: selectedFamily,
+          styleIds: ["poppins-variable"],
+          projectRoot,
+          licenseAcknowledgement: "OFL",
+          signal: new AbortController().signal,
+        },
+        {
+          fetch,
+          clock: () => new Date("2026-07-30T09:00:00.000Z"),
+        },
+      ),
+    ).rejects.toEqual(expectCode("DOWNLOAD_BLOCKED"));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("does not reject an unselected official variable font before matching the requested file", async () => {
     const projectRoot = await projectDirectory();
 
